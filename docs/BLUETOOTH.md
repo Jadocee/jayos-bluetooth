@@ -77,10 +77,12 @@ headers, and its object server answers an agent call while another call on the
 same connection is still outstanding — which is exactly the shape of pairing,
 where the daemon's own `Pair` makes BlueZ call back into the daemon's agent.
 The cost was measured on a probe crate before it was taken: 48 crates new to
-the workspace and about 72 seconds of a cold release build. `zbus = "5.13"`
-resolves to 5.13.2 under `resolver = "3"` in `Cargo.toml`, which picks
-versions the declared Rust can build: zbus from 5.14 needs Rust 1.87, and the
-crate declares 1.85.
+the workspace and about 72 seconds of a cold release build. `zbus = "6.6"`
+resolves to 6.6.0, which needs Rust 1.89, the floor `Cargo.toml` declares, and
+`resolver = "3"` there picks only versions that floor can build. zbus 6 has no
+blocking API, so the daemon's threads, which are plain threads, wait for it
+inside `zbus::block_on`, on a runtime of their own; the agents' methods are
+the daemon's only code that zbus calls (`src/bus.rs`).
 
 ## How it is put together
 
@@ -175,7 +177,7 @@ files* is set to.
 question it makes BlueZ ask has to be forwarded by the same loop that is waiting
 for it, so `Pair`, `Connect`, `CreateSession` and the portal each run on a
 thread of their own. The agent methods are `async` and await the answer: a
-blocking one stalls zbus's executor, and BlueZ's `Cancel` then cannot be
+blocking one stalls zbus's runtime, and BlueZ's `Cancel` then cannot be
 delivered at all. That was shown twice rather than assumed — by the probe the
 design started from, and by a mutation of the crate, under which the
 passkey-then-Cancel case times out.

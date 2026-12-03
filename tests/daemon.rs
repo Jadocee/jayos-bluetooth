@@ -13,19 +13,23 @@
 //! found` to stderr and return; the three that need no bus still run.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_core::Stream;
 use jayos_bluetooth::control::LOCK_GRACE;
 use serde_json::{json, Value};
-use zbus::blocking;
 use zbus::message::Header;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value as ZValue};
-use zbus::{fdo, interface, Connection, ObjectServer};
+use zbus::{
+    fdo, interface, Connection, DBusError, MessageStream, ObjectPath, ObjectServer,
+    OwnedObjectPath, OwnedVariant, Variant,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 const ADAPTER: &str = "/org/bluez/hci0";
@@ -366,7 +370,7 @@ enum BluezError {
 }
 
 async fn sleep(d: Duration) {
-    // A thread sleeping on the executor would stall every other call on it.
+    // A thread sleeping on the runtime would stall every other call on it.
     let (tx, rx) = async_channel::bounded::<()>(1);
     std::thread::spawn(move || {
         std::thread::sleep(d);
@@ -541,7 +545,7 @@ async fn emit_changed(
     conn: &Connection,
     path: &str,
     iface: &str,
-    changed: HashMap<&str, ZValue<'_>>,
+    changed: HashMap<&str, Variant<'_>>,
 ) {
     conn.emit_signal(
         None::<&str>,
@@ -586,7 +590,10 @@ impl MockDevice {
                     conn,
                     &path,
                     "org.bluez.Device1",
-                    HashMap::from([("Paired", ZValue::from(true)), ("Bonded", ZValue::from(true))]),
+                    HashMap::from([
+                        ("Paired", Variant::from(true)),
+                        ("Bonded", Variant::from(true)),
+                    ]),
                 )
                 .await;
                 Ok(())
@@ -617,7 +624,7 @@ impl MockDevice {
             conn,
             &path,
             "org.bluez.Device1",
-            HashMap::from([("Connected", ZValue::from(true))]),
+            HashMap::from([("Connected", Variant::from(true))]),
         )
         .await;
         Ok(())
@@ -868,7 +875,7 @@ fn dev(address: &str, name: &str, paired: bool, trusted: bool, passkey: u32) -> 
 }
 
 struct Bluez {
-    conn: blocking::Connection,
+    conn: Connection,
     log: Log,
     agent: AgentSlot,
     phone: Arc<Mutex<Dev>>,
@@ -885,40 +892,36 @@ impl Bluez {
             h.icon = "audio-headset".into();
             h.connect_error = Some("br-connection-page-timeout".into());
         }
-        let conn = blocking::connection::Builder::address(addr)
-            .unwrap()
-            .name("org.bluez")
-            .unwrap()
-            .serve_at("/", fdo::ObjectManager)
-            .unwrap()
-            .serve_at("/org/bluez", MockAgentManager { log: log.clone(), agent: agent.clone() })
-            .unwrap()
-            .serve_at(
-                ADAPTER,
-                MockAdapter {
-                    log: log.clone(),
-                    address: "00:11:22:33:44:55".into(),
-                    alias: "laptop".into(),
-                    powered: true,
-                    discoverable: false,
-                    discoverable_timeout: 180,
-                    pairable: true,
-                },
-            )
-            .unwrap()
-            .serve_at(
-                PHONE,
-                MockDevice { log: log.clone(), agent: agent.clone(), d: phone.clone() },
-            )
-            .unwrap()
-            .serve_at(HEADSET, MockDevice { log: log.clone(), agent: agent.clone(), d: headset })
-            .unwrap()
-            .serve_at(HEADSET, MockBattery)
-            .unwrap()
-            .serve_at(BARE, MockBareDevice)
-            .unwrap()
-            .build()
-            .unwrap();
+        let conn = zbus::block_on(
+            zbus::connection::Builder::address(addr)
+                .name("org.bluez")
+                .serve_at("/", fdo::ObjectManager)
+                .serve_at("/org/bluez", MockAgentManager { log: log.clone(), agent: agent.clone() })
+                .serve_at(
+                    ADAPTER,
+                    MockAdapter {
+                        log: log.clone(),
+                        address: "00:11:22:33:44:55".into(),
+                        alias: "laptop".into(),
+                        powered: true,
+                        discoverable: false,
+                        discoverable_timeout: 180,
+                        pairable: true,
+                    },
+                )
+                .serve_at(
+                    PHONE,
+                    MockDevice { log: log.clone(), agent: agent.clone(), d: phone.clone() },
+                )
+                .serve_at(
+                    HEADSET,
+                    MockDevice { log: log.clone(), agent: agent.clone(), d: headset },
+                )
+                .serve_at(HEADSET, MockBattery)
+                .serve_at(BARE, MockBareDevice)
+                .build(),
+        )
+        .unwrap();
         Bluez { conn, log, agent, phone }
     }
 
@@ -926,18 +929,17 @@ impl Bluez {
         &self,
         path: &str,
         iface: &str,
-        changed: HashMap<&str, ZValue<'_>>,
+        changed: HashMap<&str, Variant<'_>>,
         invalidated: Vec<&str>,
     ) {
-        self.conn
-            .emit_signal(
-                None::<&str>,
-                path,
-                "org.freedesktop.DBus.Properties",
-                "PropertiesChanged",
-                &(iface, changed, invalidated),
-            )
-            .unwrap();
+        zbus::block_on(self.conn.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &(iface, changed, invalidated),
+        ))
+        .unwrap();
     }
 
     /// Call the daemon's agent the way bluetoothd would, on a thread, since
@@ -948,29 +950,32 @@ impl Bluez {
         body: B,
     ) -> mpsc::Receiver<Result<zbus::Message, zbus::Error>>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
+        B: serde::Serialize + zbus::DynamicType + Send + 'static,
     {
         let (sender, path) = self.agent.lock().unwrap().clone().expect("an agent registered");
         let conn = self.conn.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let r = conn.call_method(
+            let r = zbus::block_on(conn.call_method(
                 Some(sender.as_str()),
                 path.as_str(),
                 Some("org.bluez.Agent1"),
                 method,
                 &body,
-            );
+            ));
             let _ = tx.send(r);
         });
         rx
     }
 }
 
+/// The name of the error a call came back with. zbus hands an error whose
+/// name its own fdo::Error knows as that, and any other as a MethodError.
 fn error_name(r: &Result<zbus::Message, zbus::Error>) -> String {
     match r {
         Ok(_) => "ok".into(),
         Err(zbus::Error::MethodError(n, _, _)) => n.as_str().to_string(),
+        Err(zbus::Error::FDO(e)) => e.name().as_str().to_string(),
         Err(e) => e.to_string(),
     }
 }
@@ -1023,14 +1028,14 @@ impl MockTransfer {
             conn,
             &path,
             "org.bluez.obex.Transfer1",
-            HashMap::from([("Status", ZValue::from("error"))]),
+            HashMap::from([("Status", Variant::from("error"))]),
         )
         .await;
         // From a thread: this method holds the object, and removing it from
         // inside would wait on itself.
-        let conn = blocking::Connection::from(conn.clone());
+        let conn = conn.clone();
         std::thread::spawn(move || {
-            let _ = conn.object_server().remove::<MockTransfer, _>(path.as_str());
+            let _ = zbus::block_on(conn.object_server().remove::<MockTransfer, _>(path.as_str()));
         });
     }
 
@@ -1138,7 +1143,7 @@ impl MockClient {
         &self,
         #[zbus(object_server)] server: &ObjectServer,
         destination: String,
-        args: HashMap<String, OwnedValue>,
+        args: HashMap<String, OwnedVariant>,
     ) -> fdo::Result<OwnedObjectPath> {
         let mut keys: Vec<String> = args
             .iter()
@@ -1183,7 +1188,7 @@ impl MockPush {
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(connection)] conn: &Connection,
         sourcefile: String,
-    ) -> Result<(OwnedObjectPath, HashMap<String, OwnedValue>), ObexdError> {
+    ) -> Result<(OwnedObjectPath, HashMap<String, OwnedVariant>), ObexdError> {
         self.s.log.push(format!("SendFile {sourcefile}"));
         // obexd's own answer while a session's link is gone and the session
         // not yet unregistered (client/session.c:860-864, client/opp.c:62-69).
@@ -1219,7 +1224,7 @@ impl MockPush {
             t.lock().unwrap().status = "active".into();
             let active = (
                 "org.bluez.obex.Transfer1",
-                HashMap::from([("Status", ZValue::from("active"))]),
+                HashMap::from([("Status", Variant::from("active"))]),
                 Vec::<&str>::new(),
             );
             conn.emit_signal(
@@ -1235,8 +1240,8 @@ impl MockPush {
                 let done = (
                     "org.bluez.obex.Transfer1",
                     HashMap::from([
-                        ("Transferred", ZValue::from(size)),
-                        ("Status", ZValue::from("complete")),
+                        ("Transferred", Variant::from(size)),
+                        ("Status", Variant::from("complete")),
                     ]),
                     Vec::<&str>::new(),
                 );
@@ -1254,8 +1259,8 @@ impl MockPush {
             conn.release_name("org.bluez.obex").await?;
             std::thread::sleep(Duration::from_millis(400));
             let mut props = HashMap::new();
-            props.insert("Size".to_string(), OwnedValue::from(size));
-            props.insert("Name".to_string(), OwnedValue::try_from(ZValue::from(name)).unwrap());
+            props.insert("Size".to_string(), OwnedVariant::from(size));
+            props.insert("Name".to_string(), OwnedVariant::try_from(Variant::from(name)).unwrap());
             return Ok((OwnedObjectPath::try_from(path).unwrap(), props));
         }
         let late = Duration::from_millis(self.s.late_ms.load(Ordering::SeqCst));
@@ -1268,18 +1273,18 @@ impl MockPush {
         } else {
             Some(object)
         };
-        let conn = blocking::Connection::from(conn.clone());
+        let conn = conn.clone();
         let (p, log, dead) = (path.clone(), self.s.log.clone(), self.dead.clone());
         std::thread::spawn(move || {
             if let Some(object) = object {
                 std::thread::sleep(late);
-                conn.object_server().at(p.as_str(), object).unwrap();
+                zbus::block_on(conn.object_server().at(p.as_str(), object)).unwrap();
             }
             progress(&conn, &log, &p, &dead, &t, size, run)
         });
         let mut props = HashMap::new();
-        props.insert("Size".to_string(), OwnedValue::from(size));
-        props.insert("Name".to_string(), OwnedValue::try_from(ZValue::from(name)).unwrap());
+        props.insert("Size".to_string(), OwnedVariant::from(size));
+        props.insert("Name".to_string(), OwnedVariant::try_from(Variant::from(name)).unwrap());
         Ok((OwnedObjectPath::try_from(path).unwrap(), props))
     }
 }
@@ -1292,7 +1297,7 @@ impl MockPush {
 /// slow transfer stops at a tenth and waits to be cancelled; one that dies
 /// fails as the link drops, and leaves its session unable to send.
 fn progress(
-    conn: &blocking::Connection,
+    conn: &Connection,
     log: &Log,
     path: &str,
     dead: &AtomicBool,
@@ -1300,27 +1305,27 @@ fn progress(
     size: u64,
     run: Run,
 ) {
-    let emit = |changed: HashMap<&str, ZValue<'_>>| {
-        let _ = conn.emit_signal(
+    let emit = |changed: HashMap<&str, Variant<'_>>| {
+        let _ = zbus::block_on(conn.emit_signal(
             None::<&str>,
             path,
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
             &("org.bluez.obex.Transfer1", changed, Vec::<&str>::new()),
-        );
+        ));
     };
     let server = conn.object_server();
     if run != Run::Fast {
         std::thread::sleep(Duration::from_millis(50));
     }
     t.lock().unwrap().status = "active".into();
-    emit(HashMap::from([("Status", ZValue::from("active"))]));
+    emit(HashMap::from([("Status", Variant::from("active"))]));
     if run == Run::Dies {
         std::thread::sleep(Duration::from_millis(100));
         dead.store(true, Ordering::SeqCst);
         t.lock().unwrap().status = "error".into();
-        emit(HashMap::from([("Status", ZValue::from("error"))]));
-        let _ = server.remove::<MockTransfer, _>(path);
+        emit(HashMap::from([("Status", Variant::from("error"))]));
+        let _ = zbus::block_on(server.remove::<MockTransfer, _>(path));
         log.push(format!("Lost {path}"));
         return;
     }
@@ -1333,7 +1338,7 @@ fn progress(
         std::thread::sleep(Duration::from_millis(150));
         if t.lock().unwrap().status == "active" {
             t.lock().unwrap().transferred = size / 10;
-            emit(HashMap::from([("Transferred", ZValue::from(size / 10))]));
+            emit(HashMap::from([("Transferred", Variant::from(size / 10))]));
         }
         return;
     }
@@ -1346,7 +1351,7 @@ fn progress(
             }
             let done = size * i / steps;
             t.lock().unwrap().transferred = done;
-            emit(HashMap::from([("Transferred", ZValue::from(done))]));
+            emit(HashMap::from([("Transferred", Variant::from(done))]));
         }
     }
     {
@@ -1357,32 +1362,29 @@ fn progress(
     // Logged before it is said, so nothing can have heard it sooner.
     log.push(format!("Complete {path}"));
     emit(HashMap::from([
-        ("Transferred", ZValue::from(size)),
-        ("Status", ZValue::from("complete")),
+        ("Transferred", Variant::from(size)),
+        ("Status", Variant::from("complete")),
     ]));
-    let _ = server.remove::<MockTransfer, _>(path);
+    let _ = zbus::block_on(server.remove::<MockTransfer, _>(path));
 }
 
 struct Obexd {
-    conn: blocking::Connection,
+    conn: Connection,
     s: ObexShared,
 }
 
 impl Obexd {
     fn start(addr: &str) -> Obexd {
         let s = ObexShared::default();
-        let conn = blocking::connection::Builder::address(addr)
-            .unwrap()
-            .name("org.bluez.obex")
-            .unwrap()
-            .serve_at("/", fdo::ObjectManager)
-            .unwrap()
-            .serve_at("/org/bluez/obex", MockObexManager { s: s.clone() })
-            .unwrap()
-            .serve_at("/org/bluez/obex", MockClient { s: s.clone() })
-            .unwrap()
-            .build()
-            .unwrap();
+        let conn = zbus::block_on(
+            zbus::connection::Builder::address(addr)
+                .name("org.bluez.obex")
+                .serve_at("/", fdo::ObjectManager)
+                .serve_at("/org/bluez/obex", MockObexManager { s: s.clone() })
+                .serve_at("/org/bluez/obex", MockClient { s: s.clone() })
+                .build(),
+        )
+        .unwrap();
         Obexd { conn, s }
     }
 
@@ -1397,12 +1399,11 @@ impl Obexd {
         let session = format!("/org/bluez/obex/server/session{n}");
         let transfer = format!("{session}/transfer{n}");
         let server = self.conn.object_server();
-        server
-            .at(
-                session.as_str(),
-                MockSession { destination: from.into(), source: "00:11:22:33:44:55".into() },
-            )
-            .unwrap();
+        zbus::block_on(server.at(
+            session.as_str(),
+            MockSession { destination: from.into(), source: "00:11:22:33:44:55".into() },
+        ))
+        .unwrap();
         let t = Arc::new(Mutex::new(TransferState {
             status: "queued".into(),
             name: name.into(),
@@ -1410,7 +1411,8 @@ impl Obexd {
             transferred: 0,
             session: session.clone(),
         }));
-        server.at(transfer.as_str(), MockTransfer { log: self.s.log.clone(), t }).unwrap();
+        zbus::block_on(server.at(transfer.as_str(), MockTransfer { log: self.s.log.clone(), t }))
+            .unwrap();
         let rx = self.authorize(&transfer);
         (transfer, rx)
     }
@@ -1423,34 +1425,31 @@ impl Obexd {
         let (tx, rx) = mpsc::channel();
         let tp = transfer.to_string();
         std::thread::spawn(move || {
-            let r = conn
-                .call_method(
-                    Some(sender.as_str()),
-                    agent.as_str(),
-                    Some("org.bluez.obex.Agent1"),
-                    "AuthorizePush",
-                    &(ObjectPath::try_from(tp.as_str()).unwrap(),),
-                )
-                .map_err(|e| match e {
-                    zbus::Error::MethodError(n, _, _) => n.as_str().to_string(),
-                    e => e.to_string(),
-                })
-                .and_then(|m| m.body().deserialize::<String>().map_err(|e| e.to_string()));
+            let r = zbus::block_on(conn.call_method(
+                Some(sender.as_str()),
+                agent.as_str(),
+                Some("org.bluez.obex.Agent1"),
+                "AuthorizePush",
+                &(ObjectPath::try_from(tp.as_str()).unwrap(),),
+            ));
+            let r = match r {
+                Ok(m) => m.body().deserialize::<String>().map_err(|e| e.to_string()),
+                Err(_) => Err(error_name(&r)),
+            };
             let _ = tx.send(r);
         });
         rx
     }
 
-    fn emit(&self, path: &str, changed: HashMap<&str, ZValue<'_>>) {
-        self.conn
-            .emit_signal(
-                None::<&str>,
-                path,
-                "org.freedesktop.DBus.Properties",
-                "PropertiesChanged",
-                &("org.bluez.obex.Transfer1", changed, Vec::<&str>::new()),
-            )
-            .unwrap();
+    fn emit(&self, path: &str, changed: HashMap<&str, Variant<'_>>) {
+        zbus::block_on(self.conn.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("org.bluez.obex.Transfer1", changed, Vec::<&str>::new()),
+        ))
+        .unwrap();
     }
 }
 
@@ -1473,7 +1472,7 @@ impl MockPortal {
         #[zbus(header)] hdr: Header<'_>,
         _parent_window: String,
         title: String,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> fdo::Result<OwnedObjectPath> {
         let token = String::try_from(options["handle_token"].try_clone().unwrap()).unwrap();
         let multiple = bool::try_from(&*options["multiple"]).unwrap_or(false);
@@ -1484,8 +1483,8 @@ impl MockPortal {
         );
         self.log.push(format!("OpenFile {title} multiple={multiple}"));
         if let Some((forger, uris)) = &self.forger {
-            let forged: HashMap<&str, ZValue> =
-                HashMap::from([("uris", ZValue::from(uris.clone()))]);
+            let forged: HashMap<&str, Variant> =
+                HashMap::from([("uris", Variant::from(uris.clone()))]);
             for to in [None, Some(caller.as_str())] {
                 forger
                     .emit_signal(
@@ -1502,7 +1501,7 @@ impl MockPortal {
             sleep(Duration::from_millis(300)).await;
         }
         let (code, uris) = self.answer.lock().unwrap().clone();
-        let results: HashMap<&str, ZValue> = HashMap::from([("uris", ZValue::from(uris))]);
+        let results: HashMap<&str, Variant> = HashMap::from([("uris", Variant::from(uris))]);
         conn.emit_signal(
             Some(caller.as_str()),
             handle.as_str(),
@@ -1595,7 +1594,7 @@ fn the_initial_state_mirrors_bluez_and_follows_its_changes() {
     rig.bluez.emit(
         PHONE,
         "org.bluez.Device1",
-        HashMap::from([("RSSI", ZValue::from(-42i16))]),
+        HashMap::from([("RSSI", Variant::from(-42i16))]),
         vec![],
     );
     d.state("the RSSI change", |s| device(s, PHONE)["rssi"] == -42);
@@ -1794,7 +1793,7 @@ fn pairing_prompts_reach_every_client_and_answers_reach_bluez() {
     rig.bluez.emit(
         BARE,
         "org.bluez.Device1",
-        HashMap::from([("Paired", ZValue::from(true))]),
+        HashMap::from([("Paired", Variant::from(true))]),
         vec![],
     );
     d.state("the display prompt gone once paired", |s| s["prompts"] == json!([]));
@@ -1841,7 +1840,7 @@ fn pairing_prompts_reach_every_client_and_answers_reach_bluez() {
     rig.bluez.emit(
         PHONE,
         "org.bluez.Device1",
-        HashMap::from([("Paired", ZValue::from(false))]),
+        HashMap::from([("Paired", Variant::from(false))]),
         vec![],
     );
     d.state("the phone unpaired", |s| device(s, PHONE)["paired"] == false);
@@ -1874,19 +1873,20 @@ fn pairing_prompts_reach_every_client_and_answers_reach_bluez() {
     // Only bluetoothd may ask: a call from another connection is refused, at
     // once. Without the time limit a stranger let through still came back
     // Rejected -- when its unanswered prompt expired, 65 s later.
-    let stranger = blocking::connection::Builder::address(rig._buses.system.as_str())
-        .unwrap()
-        .method_timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
+    let stranger = zbus::block_on(
+        zbus::connection::Builder::address(rig._buses.system.as_str())
+            .method_timeout(Duration::from_secs(3))
+            .build(),
+    )
+    .unwrap();
     let (sender, path) = rig.bluez.agent.lock().unwrap().clone().unwrap();
-    let r = stranger.call_method(
+    let r = zbus::block_on(stranger.call_method(
         Some(sender.as_str()),
         path.as_str(),
         Some("org.bluez.Agent1"),
         "RequestAuthorization",
         &(ObjectPath::try_from(PHONE).unwrap(),),
-    );
+    ));
     assert_eq!(error_name(&r), "org.bluez.Error.Rejected");
     // A state asked for now, not the one already held from before the call.
     assert_eq!(d.ask(json!({"id": "snap-stranger", "op": "snapshot"}))["ok"], true);
@@ -1928,8 +1928,8 @@ fn received_files_land_inside_the_receive_folder_under_a_safe_name() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&recv).unwrap().permissions().mode() & 0o777, 0o700);
     }
-    rig.obexd.emit(&transfer, HashMap::from([("Status", ZValue::from("active"))]));
-    rig.obexd.emit(&transfer, HashMap::from([("Transferred", ZValue::from(600u64))]));
+    rig.obexd.emit(&transfer, HashMap::from([("Status", Variant::from("active"))]));
+    rig.obexd.emit(&transfer, HashMap::from([("Transferred", Variant::from(600u64))]));
     let s = d.state("the incoming transfer", |s| {
         s["transfers"].as_array().is_some_and(|t| {
             t.iter().any(|t| t["id"] == transfer.as_str() && t["transferred"] == 600)
@@ -1948,8 +1948,8 @@ fn received_files_land_inside_the_receive_folder_under_a_safe_name() {
     rig.obexd.emit(
         &transfer,
         HashMap::from([
-            ("Transferred", ZValue::from(1234u64)),
-            ("Status", ZValue::from("complete")),
+            ("Transferred", Variant::from(1234u64)),
+            ("Status", Variant::from("complete")),
         ]),
     );
     let n = d.wait("the received notice", |v| v["event"] == "notice" && v["kind"] == "received");
@@ -1983,13 +1983,16 @@ fn received_files_land_inside_the_receive_folder_under_a_safe_name() {
     // An untrusted device is still asked.
     let (_, call) = rig.obexd.push(4, "x.bin", "AA:BB:CC:DD:EE:01");
     d.state("the untrusted device is asked", |s| prompt_of(s, "push").is_some());
-    let _ = rig.obexd.conn.call_method(
-        Some(rig.obexd.s.agent.lock().unwrap().clone().unwrap().0.as_str()),
+    // The agent's name is taken out of the lock first, so that no guard is held
+    // while the call waits on the daemon.
+    let agent = rig.obexd.s.agent.lock().unwrap().clone().unwrap().0;
+    let _ = zbus::block_on(rig.obexd.conn.call_method(
+        Some(agent.as_str()),
         "/org/jayos/bluetooth/obex",
         Some("org.bluez.obex.Agent1"),
         "Cancel",
         &(),
-    );
+    ));
     // obexd sends Cancel when its own call has timed out, and then ignores
     // the answer; but a Rejected is the only answer that could never save it.
     let r = call.recv_timeout(WAIT).unwrap();
@@ -2144,17 +2147,16 @@ fn files_are_sent_in_one_session_that_is_removed_afterwards() {
     // space, which arrives percent-encoded -- sent like `send`.
     let portal_log = Log::default();
     let answer = Arc::new(Mutex::new((1u32, Vec::<String>::new())));
-    let _portal = blocking::connection::Builder::address(rig._buses.session.as_str())
-        .unwrap()
-        .name("org.freedesktop.portal.Desktop")
-        .unwrap()
-        .serve_at(
-            "/org/freedesktop/portal/desktop",
-            MockPortal { log: portal_log.clone(), answer: answer.clone(), forger: None },
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+    let _portal = zbus::block_on(
+        zbus::connection::Builder::address(rig._buses.session.as_str())
+            .name("org.freedesktop.portal.Desktop")
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                MockPortal { log: portal_log.clone(), answer: answer.clone(), forger: None },
+            )
+            .build(),
+    )
+    .unwrap();
     let r = d.ask(json!({"id": "pk2", "op": "pick", "device": PHONE}));
     assert_eq!((r["ok"].as_bool(), r["cancelled"].as_bool()), (Some(true), Some(true)), "{r}");
     assert!(portal_log.has("OpenFile Send to Phone multiple=true"), "{:?}", portal_log.all());
@@ -2293,12 +2295,13 @@ fn discovery_yields_to_audio_streaming_over_the_adapter() {
     });
 
     // A headset connected and idle costs discovery nothing, and is left be.
-    rig.bluez.conn.object_server().at(fd.as_str(), MockTransport { state: "idle" }).unwrap();
+    zbus::block_on(rig.bluez.conn.object_server().at(fd.as_str(), MockTransport { state: "idle" }))
+        .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(log.count("StopDiscovery"), 0, "an idle transport: {:?}", log.all());
 
     // Playback starts: pending, then active. One stop, at the first.
-    let state = |v: &'static str| HashMap::from([("State", ZValue::from(v))]);
+    let state = |v: &'static str| HashMap::from([("State", Variant::from(v))]);
     rig.bluez.emit(&fd, "org.bluez.MediaTransport1", state("pending"), vec![]);
     count_reaches(log, "StopDiscovery", 1);
     rig.bluez.emit(&fd, "org.bluez.MediaTransport1", state("active"), vec![]);
@@ -2325,13 +2328,16 @@ fn discovery_yields_to_audio_streaming_over_the_adapter() {
     // switched off mid-track sends InterfacesRemoved and no State.
     rig.bluez.emit(&fd, "org.bluez.MediaTransport1", state("active"), vec![]);
     count_reaches(log, "StopDiscovery", 2);
-    rig.bluez.conn.object_server().remove::<MockTransport, _>(fd.as_str()).unwrap();
+    zbus::block_on(rig.bluez.conn.object_server().remove::<MockTransport, _>(fd.as_str())).unwrap();
     count_reaches(log, "StartDiscovery", 3);
 
     // Both clients give their interest back while paused, the watch by
     // leaving and the owner by saying so: nothing was started, so nothing is
     // stopped, and the stream's end starts nothing.
-    rig.bluez.conn.object_server().at(fd.as_str(), MockTransport { state: "active" }).unwrap();
+    zbus::block_on(
+        rig.bluez.conn.object_server().at(fd.as_str(), MockTransport { state: "active" }),
+    )
+    .unwrap();
     count_reaches(log, "StopDiscovery", 3);
     drop(w);
     std::thread::sleep(Duration::from_millis(300));
@@ -2428,7 +2434,7 @@ fn without_bluez_or_obexd_the_state_says_absent() {
     d.state("a prompt from bluez", |s| prompt_of(s, "authorize").is_some());
     // Releasing the name is what bluetoothd exiting looks like on the bus;
     // dropping the connection would not do, since the call above holds it.
-    bluez.conn.release_name("org.bluez").unwrap();
+    zbus::block_on(bluez.conn.release_name("org.bluez")).unwrap();
     let s = d.state("bluez gone", |s| s["bluez"] == false);
     assert_eq!(s["agent"], "absent");
     assert_eq!(s["devices"], json!([]));
@@ -2597,7 +2603,7 @@ fn a_send_ends_when_obexd_stops_even_with_incoming_files_off() {
         s["transfers"].as_array().is_some_and(|t| t.iter().any(|t| t["status"] == "active"))
     });
     let tid = s["transfers"][0]["id"].as_str().unwrap().to_string();
-    rig.obexd.conn.release_name("org.bluez.obex").unwrap();
+    zbus::block_on(rig.obexd.conn.release_name("org.bluez.obex")).unwrap();
     let r = d.reply("s1");
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["message"].as_str().unwrap().contains("obexd stopped"), "{r}");
@@ -2620,30 +2626,25 @@ fn a_send_on_a_machine_with_two_adapters_names_the_devices_own() {
     let r = d.ask(json!({"id": "s0", "op": "send", "device": PHONE, "files": files}));
     assert_eq!(r["ok"], true, "{r}");
     let server = rig.bluez.conn.object_server();
-    server
-        .at(
-            "/org/bluez/hci1",
-            MockAdapter {
-                log: rig.bluez.log.clone(),
-                address: "00:11:22:33:44:66".into(),
-                alias: "dongle".into(),
-                powered: true,
-                discoverable: false,
-                discoverable_timeout: 180,
-                pairable: true,
-            },
-        )
-        .unwrap();
+    zbus::block_on(server.at(
+        "/org/bluez/hci1",
+        MockAdapter {
+            log: rig.bluez.log.clone(),
+            address: "00:11:22:33:44:66".into(),
+            alias: "dongle".into(),
+            powered: true,
+            discoverable: false,
+            discoverable_timeout: 180,
+            pairable: true,
+        },
+    ))
+    .unwrap();
     let far = "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_07";
-    server
-        .at(
-            far,
-            MockFarDevice {
-                address: "AA:BB:CC:DD:EE:07".into(),
-                adapter: "/org/bluez/hci1".into(),
-            },
-        )
-        .unwrap();
+    zbus::block_on(server.at(
+        far,
+        MockFarDevice { address: "AA:BB:CC:DD:EE:07".into(), adapter: "/org/bluez/hci1".into() },
+    ))
+    .unwrap();
     d.state("two adapters, and the far phone", |s| {
         s["adapters"].as_array().is_some_and(|a| a.len() == 2)
             && s["devices"].as_array().is_some_and(|v| v.iter().any(|x| x["path"] == far))
@@ -2725,7 +2726,7 @@ fn a_restarted_obexd_does_not_inherit_the_last_ones_transfers() {
 
     // A restart as obexd does one: the name unowned in between, since obexd
     // asks for it with DO_NOT_QUEUE (gdbus/mainloop.c:325-326).
-    rig.obexd.conn.release_name("org.bluez.obex").unwrap();
+    zbus::block_on(rig.obexd.conn.release_name("org.bluez.obex")).unwrap();
     d.state("obexd gone", |s| s["obex"] != "ready");
     let second = Obexd::start(&session);
     second.s.fast.store(true, Ordering::SeqCst);
@@ -2747,7 +2748,7 @@ fn a_restarted_obexd_does_not_inherit_the_last_ones_transfers() {
     let third = Obexd::start(&session);
     third.s.fast.store(true, Ordering::SeqCst);
     third.s.late_ms.store(400, Ordering::SeqCst);
-    second.conn.release_name("org.bluez.obex").unwrap();
+    zbus::block_on(second.conn.release_name("org.bluez.obex")).unwrap();
     assert!(
         third.s.log.wait("RegisterAgent /org/jayos/bluetooth/obex"),
         "the new owner was not given the agent: {:?}",
@@ -2812,7 +2813,7 @@ fn a_client_dropped_for_not_reading_cannot_take_discovery() {
     d.state("not scanning", |s| s["adapters"][0]["scanning"] == false);
 }
 
-type Tree = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+type Tree = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
 /// How a hand-driven bluetoothd answers GetManagedObjects.
 #[derive(Clone, Default)]
@@ -2831,82 +2832,92 @@ struct Raw {
 /// what it sends after an answer can be placed exactly. It logs
 /// `GetManagedObjects` when asked and `answered` once it has.
 ///
-/// It listens before it takes the name. zbus hands a MessageIterator only
+/// It listens before it takes the name. zbus hands a MessageStream only
 /// what arrives after it exists, and the name was taken while the connection
-/// was built, with the iterator made after: the daemon, which asks for the
+/// was built, with the stream made after: the daemon, which asks for the
 /// tree the moment the name has an owner, could ask in between, and its
 /// GetManagedObjects was never seen and never answered. On a loaded CPU that
 /// was 2 runs in 3 of `a_device_bluez_adds_just_after_answering_the_fetch_is_kept`,
 /// the daemon holding `bluez:false` with its fetch waiting out the call's
 /// 120 s (found by `check_rust_tests`, 2026-11-07).
-fn raw_bluez(addr: &str, how: Raw) -> (blocking::Connection, Log) {
-    let conn = blocking::connection::Builder::address(addr).unwrap().build().unwrap();
+fn raw_bluez(addr: &str, how: Raw) -> (Connection, Log) {
+    let conn = zbus::block_on(zbus::connection::Builder::address(addr).build()).unwrap();
     let c = conn.clone();
-    let messages = blocking::MessageIterator::from(&c);
-    conn.request_name("org.bluez").unwrap();
+    let mut messages = MessageStream::from(&c);
+    zbus::block_on(conn.request_name("org.bluez")).unwrap();
     let log = Log::default();
     let said = log.clone();
     std::thread::spawn(move || {
-        let text = |v: &str| OwnedValue::try_from(ZValue::from(v)).unwrap();
-        for msg in messages {
-            let Ok(msg) = msg else { return };
-            if msg.message_type() != zbus::message::Type::MethodCall {
-                continue;
-            }
-            let hdr = msg.header();
-            if hdr.member().map(|m| m.as_str()) != Some("GetManagedObjects") {
-                // RegisterAgent, RequestDefaultAgent, StartDiscovery: yes to
-                // everything, and written down for the tests that count them.
-                if let Some(m) = hdr.member() {
-                    said.push(m.as_str());
+        zbus::block_on(async move {
+            let text = |v: &str| OwnedVariant::try_from(Variant::from(v)).unwrap();
+            while let Some(msg) = next(&mut messages).await {
+                let Ok(msg) = msg else { return };
+                if msg.message_type() != zbus::message::Type::MethodCall {
+                    continue;
                 }
-                let _ = c.reply(&hdr, &());
-                continue;
-            }
-            said.push("GetManagedObjects");
-            std::thread::sleep(how.delay);
-            let mut tree: Tree = HashMap::new();
-            tree.insert(
-                OwnedObjectPath::try_from(ADAPTER).unwrap(),
-                HashMap::from([(
-                    "org.bluez.Adapter1".to_string(),
-                    HashMap::from([
-                        ("Address".to_string(), text("00:11:22:33:44:55")),
-                        ("Alias".to_string(), text("laptop")),
-                        ("Powered".to_string(), OwnedValue::from(true)),
-                    ]),
-                )]),
-            );
-            for i in 0..how.padding {
-                let props = (0..8).map(|k| (format!("P{k}"), text("padding, padding"))).collect();
+                let hdr = msg.header();
+                if hdr.member().map(|m| m.as_str()) != Some("GetManagedObjects") {
+                    // RegisterAgent, RequestDefaultAgent, StartDiscovery: yes to
+                    // everything, and written down for the tests that count them.
+                    if let Some(m) = hdr.member() {
+                        said.push(m.as_str());
+                    }
+                    let _ = c.reply(&hdr, &()).await;
+                    continue;
+                }
+                said.push("GetManagedObjects");
+                std::thread::sleep(how.delay);
+                let mut tree: Tree = HashMap::new();
                 tree.insert(
-                    OwnedObjectPath::try_from(format!("/org/bluez/hci0/pad{i}")).unwrap(),
-                    HashMap::from([("org.jayos.Padding".to_string(), props)]),
+                    OwnedObjectPath::try_from(ADAPTER).unwrap(),
+                    HashMap::from([(
+                        "org.bluez.Adapter1".to_string(),
+                        HashMap::from([
+                            ("Address".to_string(), text("00:11:22:33:44:55")),
+                            ("Alias".to_string(), text("laptop")),
+                            ("Powered".to_string(), OwnedVariant::from(true)),
+                        ]),
+                    )]),
                 );
+                for i in 0..how.padding {
+                    let props =
+                        (0..8).map(|k| (format!("P{k}"), text("padding, padding"))).collect();
+                    tree.insert(
+                        OwnedObjectPath::try_from(format!("/org/bluez/hci0/pad{i}")).unwrap(),
+                        HashMap::from([("org.jayos.Padding".to_string(), props)]),
+                    );
+                }
+                if c.reply(&hdr, &tree).await.is_err() {
+                    return;
+                }
+                said.push("answered");
+                let Some(late) = &how.late_device else { continue };
+                let device: HashMap<&str, HashMap<&str, Variant>> = HashMap::from([(
+                    "org.bluez.Device1",
+                    HashMap::from([
+                        ("Address", Variant::from("AA:BB:CC:DD:EE:09")),
+                        ("Alias", Variant::from("Late")),
+                        ("Adapter", Variant::from(ObjectPath::try_from(ADAPTER).unwrap())),
+                    ]),
+                )]);
+                let _ = c
+                    .emit_signal(
+                        None::<&str>,
+                        "/",
+                        "org.freedesktop.DBus.ObjectManager",
+                        "InterfacesAdded",
+                        &(ObjectPath::try_from(late.as_str()).unwrap(), device),
+                    )
+                    .await;
             }
-            if c.reply(&hdr, &tree).is_err() {
-                return;
-            }
-            said.push("answered");
-            let Some(late) = &how.late_device else { continue };
-            let device: HashMap<&str, HashMap<&str, ZValue>> = HashMap::from([(
-                "org.bluez.Device1",
-                HashMap::from([
-                    ("Address", ZValue::from("AA:BB:CC:DD:EE:09")),
-                    ("Alias", ZValue::from("Late")),
-                    ("Adapter", ZValue::from(ObjectPath::try_from(ADAPTER).unwrap())),
-                ]),
-            )]);
-            let _ = c.emit_signal(
-                None::<&str>,
-                "/",
-                "org.freedesktop.DBus.ObjectManager",
-                "InterfacesAdded",
-                &(ObjectPath::try_from(late.as_str()).unwrap(), device),
-            );
-        }
+        })
     });
     (conn, log)
+}
+
+/// The next message of `stream`, or None once its connection has closed.
+async fn next(stream: &mut MessageStream) -> Option<zbus::Result<zbus::Message>> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 /// A change BlueZ makes just after answering the daemon's GetManagedObjects
@@ -2934,7 +2945,7 @@ fn a_device_bluez_adds_just_after_answering_the_fetch_is_kept() {
                     && v["devices"].as_array().is_some_and(|d| d.iter().any(|x| x["path"] == late))
             },
         );
-        bluez.release_name("org.bluez").unwrap();
+        zbus::block_on(bluez.release_name("org.bluez")).unwrap();
         d.state("bluetoothd gone", |s| s["bluez"] == false);
     }
 }
@@ -2950,7 +2961,7 @@ fn an_answer_from_a_bluetoothd_that_has_left_is_not_applied() {
     let how = Raw { delay: Duration::from_millis(500), ..Raw::default() };
     let (bluez, log) = raw_bluez(&buses.system, how);
     assert!(log.wait("GetManagedObjects"), "never asked: {:?}", log.all());
-    bluez.release_name("org.bluez").unwrap();
+    zbus::block_on(bluez.release_name("org.bluez")).unwrap();
     assert!(log.wait("answered"), "{:?}", log.all());
     // The late answer is applied, if it is, as soon as it is read: a second
     // is long enough to see it, and the state must say no bluetoothd
@@ -2981,7 +2992,7 @@ fn a_scan_given_up_while_bluetoothd_is_away_stays_given_up() {
     assert_eq!(w.reply("on")["ok"], true);
     assert!(log.wait("StartDiscovery"), "{:?}", log.all());
 
-    bluez.release_name("org.bluez").unwrap();
+    zbus::block_on(bluez.release_name("org.bluez")).unwrap();
     w.state("bluetoothd gone", |s| s["bluez"] == false);
     w.send(json!({"id": "off", "op": "scan", "adapter": ADAPTER, "on": false}));
     assert_eq!(w.reply("off")["ok"], true, "giving interest back needs no bluetoothd");
@@ -3011,34 +3022,32 @@ fn an_adapter_that_returns_powered_is_scanned_for_again() {
     assert_eq!(w.reply("on")["ok"], true);
     assert!(log.wait("StartDiscovery"), "{:?}", log.all());
 
-    bluez
-        .emit_signal(
-            None::<&str>,
-            "/",
-            "org.freedesktop.DBus.ObjectManager",
-            "InterfacesRemoved",
-            &(ObjectPath::try_from(ADAPTER).unwrap(), vec!["org.bluez.Adapter1"]),
-        )
-        .unwrap();
+    zbus::block_on(bluez.emit_signal(
+        None::<&str>,
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesRemoved",
+        &(ObjectPath::try_from(ADAPTER).unwrap(), vec!["org.bluez.Adapter1"]),
+    ))
+    .unwrap();
     w.state("the adapter gone", |s| s["adapters"].as_array().is_some_and(|a| a.is_empty()));
 
-    let adapter: HashMap<&str, HashMap<&str, ZValue>> = HashMap::from([(
+    let adapter: HashMap<&str, HashMap<&str, Variant>> = HashMap::from([(
         "org.bluez.Adapter1",
         HashMap::from([
-            ("Address", ZValue::from("00:11:22:33:44:55")),
-            ("Alias", ZValue::from("laptop")),
-            ("Powered", ZValue::from(true)),
+            ("Address", Variant::from("00:11:22:33:44:55")),
+            ("Alias", Variant::from("laptop")),
+            ("Powered", Variant::from(true)),
         ]),
     )]);
-    bluez
-        .emit_signal(
-            None::<&str>,
-            "/",
-            "org.freedesktop.DBus.ObjectManager",
-            "InterfacesAdded",
-            &(ObjectPath::try_from(ADAPTER).unwrap(), adapter),
-        )
-        .unwrap();
+    zbus::block_on(bluez.emit_signal(
+        None::<&str>,
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesAdded",
+        &(ObjectPath::try_from(ADAPTER).unwrap(), adapter),
+    ))
+    .unwrap();
     w.state("the adapter back", |s| s["adapters"][0]["powered"] == true);
     let deadline = Instant::now() + WAIT;
     while log.count("StartDiscovery") < 2 && Instant::now() < deadline {
@@ -3059,41 +3068,39 @@ fn what_bluetoothd_changes_before_it_leaves_is_sent_before_it_is_gone() {
     let (bluez, _) = raw_bluez(&buses.system, Raw::default());
     d.state("bluetoothd", |s| s["bluez"] == true);
     let dev = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_07";
-    let device: HashMap<&str, HashMap<&str, ZValue>> = HashMap::from([(
+    let device: HashMap<&str, HashMap<&str, Variant>> = HashMap::from([(
         "org.bluez.Device1",
         HashMap::from([
-            ("Address", ZValue::from("AA:BB:CC:DD:EE:07")),
-            ("Alias", ZValue::from("Buds")),
-            ("Adapter", ZValue::from(ObjectPath::try_from(ADAPTER).unwrap())),
-            ("Connected", ZValue::from(true)),
+            ("Address", Variant::from("AA:BB:CC:DD:EE:07")),
+            ("Alias", Variant::from("Buds")),
+            ("Adapter", Variant::from(ObjectPath::try_from(ADAPTER).unwrap())),
+            ("Connected", Variant::from(true)),
         ]),
     )]);
-    bluez
-        .emit_signal(
-            None::<&str>,
-            "/",
-            "org.freedesktop.DBus.ObjectManager",
-            "InterfacesAdded",
-            &(ObjectPath::try_from(dev).unwrap(), device),
-        )
-        .unwrap();
+    zbus::block_on(bluez.emit_signal(
+        None::<&str>,
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesAdded",
+        &(ObjectPath::try_from(dev).unwrap(), device),
+    ))
+    .unwrap();
     d.state("the device connected", |s| {
         s["devices"]
             .as_array()
             .is_some_and(|v| v.iter().any(|x| x["path"] == dev && x["connected"] == true))
     });
     // Within the interval the state above opened: folded, unless flushed.
-    let gone: HashMap<&str, ZValue> = HashMap::from([("Connected", ZValue::from(false))]);
-    bluez
-        .emit_signal(
-            None::<&str>,
-            dev,
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            &("org.bluez.Device1", gone, Vec::<&str>::new()),
-        )
-        .unwrap();
-    bluez.release_name("org.bluez").unwrap();
+    let gone: HashMap<&str, Variant> = HashMap::from([("Connected", Variant::from(false))]);
+    zbus::block_on(bluez.emit_signal(
+        None::<&str>,
+        dev,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &("org.bluez.Device1", gone, Vec::<&str>::new()),
+    ))
+    .unwrap();
+    zbus::block_on(bluez.release_name("org.bluez")).unwrap();
     let mut said_gone = false;
     let until = Instant::now() + WAIT;
     while let Ok(v) = d.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -3175,9 +3182,11 @@ fn only_obexd_may_ask_about_a_push() {
     let session = "/org/bluez/obex/server/session77";
     let transfer = format!("{session}/transfer77");
     let server = rig.obexd.conn.object_server();
-    server
-        .at(session, MockSession { destination: "AA:BB:CC:DD:EE:01".into(), source: String::new() })
-        .unwrap();
+    zbus::block_on(server.at(
+        session,
+        MockSession { destination: "AA:BB:CC:DD:EE:01".into(), source: String::new() },
+    ))
+    .unwrap();
     let t = Arc::new(Mutex::new(TransferState {
         status: "queued".into(),
         name: "invoice.pdf".into(),
@@ -3185,20 +3194,22 @@ fn only_obexd_may_ask_about_a_push() {
         transferred: 0,
         session: session.into(),
     }));
-    server.at(transfer.as_str(), MockTransfer { log: rig.obexd.s.log.clone(), t }).unwrap();
-    let (sender, agent) = rig.obexd.s.agent.lock().unwrap().clone().unwrap();
-    let stranger = blocking::connection::Builder::address(rig._buses.session.as_str())
-        .unwrap()
-        .method_timeout(Duration::from_secs(3))
-        .build()
+    zbus::block_on(server.at(transfer.as_str(), MockTransfer { log: rig.obexd.s.log.clone(), t }))
         .unwrap();
-    let r = stranger.call_method(
+    let (sender, agent) = rig.obexd.s.agent.lock().unwrap().clone().unwrap();
+    let stranger = zbus::block_on(
+        zbus::connection::Builder::address(rig._buses.session.as_str())
+            .method_timeout(Duration::from_secs(3))
+            .build(),
+    )
+    .unwrap();
+    let r = zbus::block_on(stranger.call_method(
         Some(sender.as_str()),
         agent.as_str(),
         Some("org.bluez.obex.Agent1"),
         "AuthorizePush",
         &(ObjectPath::try_from(transfer.as_str()).unwrap(),),
-    );
+    ));
     assert_eq!(error_name(&r), "org.bluez.obex.Error.Rejected");
     let d = &mut rig.daemon;
     assert_eq!(d.ask(json!({"id": "snap", "op": "snapshot"}))["ok"], true);
@@ -3261,17 +3272,16 @@ fn a_send_or_pick_that_fails_before_any_transfer_is_a_notice() {
 
     // A chooser that fails, rather than one the person closes.
     let answer = Arc::new(Mutex::new((2u32, Vec::<String>::new())));
-    let _portal = blocking::connection::Builder::address(rig._buses.session.as_str())
-        .unwrap()
-        .name("org.freedesktop.portal.Desktop")
-        .unwrap()
-        .serve_at(
-            "/org/freedesktop/portal/desktop",
-            MockPortal { log: Log::default(), answer: answer.clone(), forger: None },
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+    let _portal = zbus::block_on(
+        zbus::connection::Builder::address(rig._buses.session.as_str())
+            .name("org.freedesktop.portal.Desktop")
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                MockPortal { log: Log::default(), answer: answer.clone(), forger: None },
+            )
+            .build(),
+    )
+    .unwrap();
     let r = d.ask(json!({"id": "pk-fail", "op": "pick", "device": PHONE}));
     assert_eq!(r["ok"], false, "{r}");
     let n = d.wait("the chooser's failure", |v| v["event"] == "notice" && v["kind"] == "failed");
@@ -3299,26 +3309,24 @@ fn a_response_from_anyone_but_the_portal_is_not_the_persons_choice() {
     let Some(mut rig) = Rig::start() else { return };
     let chosen = files_in(&rig.env.dir, "pick", &["chosen.txt"]);
     let secret = files_in(&rig.env.dir, "keys", &["id_ed25519"]);
-    let forger = blocking::connection::Builder::address(rig._buses.session.as_str())
-        .unwrap()
-        .build()
-        .unwrap();
+    let forger =
+        zbus::block_on(zbus::connection::Builder::address(rig._buses.session.as_str()).build())
+            .unwrap();
     let answer = Arc::new(Mutex::new((0u32, vec![format!("file://{}", chosen[0])])));
-    let _portal = blocking::connection::Builder::address(rig._buses.session.as_str())
-        .unwrap()
-        .name("org.freedesktop.portal.Desktop")
-        .unwrap()
-        .serve_at(
-            "/org/freedesktop/portal/desktop",
-            MockPortal {
-                log: Log::default(),
-                answer,
-                forger: Some((forger.inner().clone(), vec![format!("file://{}", secret[0])])),
-            },
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+    let _portal = zbus::block_on(
+        zbus::connection::Builder::address(rig._buses.session.as_str())
+            .name("org.freedesktop.portal.Desktop")
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                MockPortal {
+                    log: Log::default(),
+                    answer,
+                    forger: Some((forger.clone(), vec![format!("file://{}", secret[0])])),
+                },
+            )
+            .build(),
+    )
+    .unwrap();
     let r = rig.daemon.ask(json!({"id": "pk", "op": "pick", "device": PHONE}));
     let log = rig.obexd.s.log.all();
     assert!(!log.contains(&format!("SendFile {}", secret[0])), "a forged choice was sent: {log:?}");
@@ -3345,51 +3353,47 @@ fn a_signal_from_anyone_but_the_service_is_ignored() {
 
     let (on_session, _) = rig.obexd.s.agent.lock().unwrap().clone().unwrap();
     let (on_system, _) = rig.bluez.agent.lock().unwrap().clone().unwrap();
-    let session = blocking::connection::Builder::address(rig._buses.session.as_str())
-        .unwrap()
-        .build()
-        .unwrap();
-    let system = blocking::connection::Builder::address(rig._buses.system.as_str())
-        .unwrap()
-        .build()
-        .unwrap();
-    session
-        .emit_signal(
-            Some(on_session.as_str()),
-            tid.as_str(),
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            &(
-                "org.bluez.obex.Transfer1",
-                HashMap::from([("Status", ZValue::from("complete"))]),
-                Vec::<&str>::new(),
-            ),
-        )
-        .unwrap();
-    let spoof: HashMap<&str, HashMap<&str, ZValue>> = HashMap::from([(
+    let session =
+        zbus::block_on(zbus::connection::Builder::address(rig._buses.session.as_str()).build())
+            .unwrap();
+    let system =
+        zbus::block_on(zbus::connection::Builder::address(rig._buses.system.as_str()).build())
+            .unwrap();
+    zbus::block_on(session.emit_signal(
+        Some(on_session.as_str()),
+        tid.as_str(),
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &(
+            "org.bluez.obex.Transfer1",
+            HashMap::from([("Status", Variant::from("complete"))]),
+            Vec::<&str>::new(),
+        ),
+    ))
+    .unwrap();
+    let spoof: HashMap<&str, HashMap<&str, Variant>> = HashMap::from([(
         "org.bluez.Device1",
         HashMap::from([
-            ("Address", ZValue::from("66:66:66:66:66:66")),
-            ("Alias", ZValue::from("Your headphones")),
+            ("Address", Variant::from("66:66:66:66:66:66")),
+            ("Alias", Variant::from("Your headphones")),
         ]),
     )]);
-    system
-        .emit_signal(
-            Some(on_system.as_str()),
-            "/",
-            "org.freedesktop.DBus.ObjectManager",
-            "InterfacesAdded",
-            &(ObjectPath::try_from(fake).unwrap(), spoof),
-        )
-        .unwrap();
+    zbus::block_on(system.emit_signal(
+        Some(on_system.as_str()),
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesAdded",
+        &(ObjectPath::try_from(fake).unwrap(), spoof),
+    ))
+    .unwrap();
     // Taken, the forgeries showed within a few milliseconds; then the real
     // services speak, and what they say must get through.
     std::thread::sleep(Duration::from_millis(300));
-    rig.obexd.emit(&tid, HashMap::from([("Transferred", ZValue::from(900u64))]));
+    rig.obexd.emit(&tid, HashMap::from([("Transferred", Variant::from(900u64))]));
     rig.bluez.emit(
         PHONE,
         "org.bluez.Device1",
-        HashMap::from([("RSSI", ZValue::from(-33i16))]),
+        HashMap::from([("RSSI", Variant::from(-33i16))]),
         vec![],
     );
     let s = d.state("bluetoothd's own change", |s| device(s, PHONE)["rssi"] == -33);

@@ -9,14 +9,14 @@
 //! device it already listed; read, not run).
 //!
 //! Values are kept as a small enum of their own rather than as
-//! `zvariant::OwnedValue`, which cannot be cloned infallibly (it may hold a
+//! zbus's `OwnedVariant`, which cannot be cloned infallibly (it may hold a
 //! file descriptor) and compares awkwardly. Nothing BlueZ publishes on the
 //! interfaces read here needs more than these shapes.
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{json, Value};
-use zbus::zvariant::{OwnedValue, Value as ZValue};
+use zbus::{OwnedVariant, Variant};
 
 pub const ADAPTER: &str = "org.bluez.Adapter1";
 pub const DEVICE: &str = "org.bluez.Device1";
@@ -42,33 +42,33 @@ pub enum Val {
 }
 
 impl Val {
-    pub fn from_value(v: &ZValue<'_>) -> Val {
+    pub fn from_value(v: &Variant<'_>) -> Val {
         match v {
-            ZValue::Bool(b) => Val::Bool(*b),
-            ZValue::U8(n) => Val::Int(i64::from(*n)),
-            ZValue::I16(n) => Val::Int(i64::from(*n)),
-            ZValue::U16(n) => Val::Int(i64::from(*n)),
-            ZValue::I32(n) => Val::Int(i64::from(*n)),
-            ZValue::U32(n) => Val::Int(i64::from(*n)),
-            ZValue::I64(n) => Val::Int(*n),
+            Variant::Bool(b) => Val::Bool(*b),
+            Variant::U8(n) => Val::Int(i64::from(*n)),
+            Variant::I16(n) => Val::Int(i64::from(*n)),
+            Variant::U16(n) => Val::Int(i64::from(*n)),
+            Variant::I32(n) => Val::Int(i64::from(*n)),
+            Variant::U32(n) => Val::Int(i64::from(*n)),
+            Variant::I64(n) => Val::Int(*n),
             // u64 above i64::MAX is not a value BlueZ or obexd sends (sizes and
             // byte counts); saturating is better than wrapping negative.
-            ZValue::U64(n) => Val::Int(i64::try_from(*n).unwrap_or(i64::MAX)),
-            ZValue::Str(s) => Val::Str(s.as_str().to_string()),
-            ZValue::ObjectPath(p) => Val::Str(p.as_str().to_string()),
-            ZValue::Value(inner) => Val::from_value(inner),
-            ZValue::Array(a) => {
+            Variant::U64(n) => Val::Int(i64::try_from(*n).unwrap_or(i64::MAX)),
+            Variant::Str(s) => Val::Str(s.as_str().to_string()),
+            Variant::ObjectPath(p) => Val::Str(p.as_str().to_string()),
+            Variant::Variant(inner) => Val::from_value(inner),
+            Variant::Array(a) => {
                 let mut out = Vec::new();
                 for item in a.inner() {
                     match item {
-                        ZValue::Str(s) => out.push(s.as_str().to_string()),
-                        ZValue::ObjectPath(p) => out.push(p.as_str().to_string()),
+                        Variant::Str(s) => out.push(s.as_str().to_string()),
+                        Variant::ObjectPath(p) => out.push(p.as_str().to_string()),
                         _ => return Val::Other,
                     }
                 }
                 Val::List(out)
             }
-            ZValue::Dict(d) => {
+            Variant::Dict(d) => {
                 let mut keys = Vec::new();
                 for (k, _) in d.iter() {
                     match Val::from_value(k) {
@@ -89,7 +89,7 @@ pub type Props = BTreeMap<String, Val>;
 pub type Ifaces = BTreeMap<String, Props>;
 
 /// Convert a D-Bus property map.
-pub fn props_from(map: &HashMap<String, OwnedValue>) -> Props {
+pub fn props_from(map: &HashMap<String, OwnedVariant>) -> Props {
     map.iter().map(|(k, v)| (k.clone(), Val::from_value(v))).collect()
 }
 
@@ -354,7 +354,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::{Array, Dict, ObjectPath, Signature};
+    use zbus::{Array, Dict, ObjectPath, Signature};
 
     fn props(pairs: &[(&str, Val)]) -> Props {
         pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
@@ -412,21 +412,21 @@ mod tests {
 
     #[test]
     fn values_reduce_to_what_a_snapshot_shows() {
-        assert_eq!(Val::from_value(&ZValue::I16(-70)), Val::Int(-70));
-        assert_eq!(Val::from_value(&ZValue::U32(0x240404)), Val::Int(0x240404));
-        assert_eq!(Val::from_value(&ZValue::U8(80)), Val::Int(80));
-        assert_eq!(Val::from_value(&ZValue::U64(u64::MAX)), Val::Int(i64::MAX));
-        assert_eq!(Val::from_value(&ZValue::from("x")), Val::Str("x".into()));
+        assert_eq!(Val::from_value(&Variant::I16(-70)), Val::Int(-70));
+        assert_eq!(Val::from_value(&Variant::U32(0x240404)), Val::Int(0x240404));
+        assert_eq!(Val::from_value(&Variant::U8(80)), Val::Int(80));
+        assert_eq!(Val::from_value(&Variant::U64(u64::MAX)), Val::Int(i64::MAX));
+        assert_eq!(Val::from_value(&Variant::from("x")), Val::Str("x".into()));
         let p = ObjectPath::try_from("/org/bluez/hci0").unwrap();
-        assert_eq!(Val::from_value(&ZValue::from(p)), Val::Str("/org/bluez/hci0".into()));
+        assert_eq!(Val::from_value(&Variant::from(p)), Val::Str("/org/bluez/hci0".into()));
         let a = Array::from(vec!["a", "b"]);
-        assert_eq!(Val::from_value(&ZValue::from(a)), Val::List(vec!["a".into(), "b".into()]));
+        assert_eq!(Val::from_value(&Variant::from(a)), Val::List(vec!["a".into(), "b".into()]));
         let mut d = Dict::new(&Signature::U16, &Signature::Variant);
-        d.add(0x004cu16, ZValue::from(vec![1u8, 2])).unwrap();
-        d.add(0x0006u16, ZValue::from(vec![3u8])).unwrap();
-        assert_eq!(Val::from_value(&ZValue::from(d)), Val::Keys(vec![6, 0x4c]));
-        assert_eq!(Val::from_value(&ZValue::new(ZValue::Bool(true))), Val::Bool(true));
-        assert_eq!(Val::from_value(&ZValue::F64(1.0)), Val::Other);
+        d.add(0x004cu16, Variant::from(vec![1u8, 2])).unwrap();
+        d.add(0x0006u16, Variant::from(vec![3u8])).unwrap();
+        assert_eq!(Val::from_value(&Variant::from(d)), Val::Keys(vec![6, 0x4c]));
+        assert_eq!(Val::from_value(&Variant::new(Variant::Bool(true))), Val::Bool(true));
+        assert_eq!(Val::from_value(&Variant::F64(1.0)), Val::Other);
     }
 
     #[test]

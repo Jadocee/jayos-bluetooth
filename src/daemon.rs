@@ -25,8 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use zbus::blocking::Connection;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value as ZValue};
+use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::agent::{AgentEvent, ObexAgent, Owner, PairingAgent};
 use crate::bus::{self, BusError, Signal, BLUEZ, OBEX};
@@ -486,10 +485,12 @@ fn connect_system(tx: Sender<Event>, owner: Owner) {
         "system",
         tx,
         move || {
-            zbus::blocking::connection::Builder::system()?
-                .serve_at(bus::AGENT_PATH, PairingAgent::new(core.clone(), owner.clone()))?
-                .method_timeout(bus::CALL_TIMEOUT)
-                .build()
+            zbus::block_on(
+                zbus::connection::Builder::system()
+                    .serve_at(bus::AGENT_PATH, PairingAgent::new(core.clone(), owner.clone()))
+                    .method_timeout(bus::CALL_TIMEOUT)
+                    .build(),
+            )
         },
         Event::SystemUp,
     );
@@ -502,10 +503,12 @@ fn connect_session(tx: Sender<Event>, owner: Owner) {
         "session",
         tx,
         move || {
-            zbus::blocking::connection::Builder::session()?
-                .serve_at(bus::OBEX_AGENT_PATH, ObexAgent::new(core.clone(), owner.clone()))?
-                .method_timeout(bus::CALL_TIMEOUT)
-                .build()
+            zbus::block_on(
+                zbus::connection::Builder::session()
+                    .serve_at(bus::OBEX_AGENT_PATH, ObexAgent::new(core.clone(), owner.clone()))
+                    .method_timeout(bus::CALL_TIMEOUT)
+                    .build(),
+            )
         },
         Event::SessionUp,
     );
@@ -1478,13 +1481,13 @@ impl Core {
                 self.reply_ok(client, &id, name);
             }
             Op::Power { adapter, on } => {
-                self.adapter_set(client, id, name, adapter, "Powered", ZValue::from(on))
+                self.adapter_set(client, id, name, adapter, "Powered", Variant::from(on))
             }
             Op::AdapterName { adapter, name: alias } => {
-                self.adapter_set(client, id, name, adapter, "Alias", ZValue::from(alias))
+                self.adapter_set(client, id, name, adapter, "Alias", Variant::from(alias))
             }
             Op::Discoverable { adapter, on } => {
-                self.adapter_set(client, id, name, adapter, "Discoverable", ZValue::from(on))
+                self.adapter_set(client, id, name, adapter, "Discoverable", Variant::from(on))
             }
             Op::DiscoverableTimeout { adapter, seconds } => self.adapter_set(
                 client,
@@ -1492,10 +1495,10 @@ impl Core {
                 name,
                 adapter,
                 "DiscoverableTimeout",
-                ZValue::from(seconds),
+                Variant::from(seconds),
             ),
             Op::Pairable { adapter, on } => {
-                self.adapter_set(client, id, name, adapter, "Pairable", ZValue::from(on))
+                self.adapter_set(client, id, name, adapter, "Pairable", Variant::from(on))
             }
             Op::Scan { adapter, on } => self.scan(client, id, adapter, on),
             Op::Connect { device }
@@ -1504,16 +1507,16 @@ impl Core {
             | Op::Remove { device }
             | Op::CancelPair { device } => self.device_call(client, id, name, device),
             Op::Trust { device, on } => {
-                self.device_set(client, id, name, device, "Trusted", ZValue::from(on))
+                self.device_set(client, id, name, device, "Trusted", Variant::from(on))
             }
             Op::Block { device, on } => {
-                self.device_set(client, id, name, device, "Blocked", ZValue::from(on))
+                self.device_set(client, id, name, device, "Blocked", Variant::from(on))
             }
             Op::Wake { device, on } => {
-                self.device_set(client, id, name, device, "WakeAllowed", ZValue::from(on))
+                self.device_set(client, id, name, device, "WakeAllowed", Variant::from(on))
             }
             Op::Rename { device, name: alias } => {
-                self.device_set(client, id, name, device, "Alias", ZValue::from(alias))
+                self.device_set(client, id, name, device, "Alias", Variant::from(alias))
             }
             Op::Send { device, files } => self.send(client, id, name, device, files),
             Op::Pick { device } => self.pick(client, id, device),
@@ -1561,7 +1564,7 @@ impl Core {
         op: &'static str,
         adapter: String,
         prop: &'static str,
-        value: ZValue<'static>,
+        value: Variant<'static>,
     ) {
         if !self.bluez_target(client, &id, op, &adapter, ADAPTER) {
             return;
@@ -1604,7 +1607,7 @@ impl Core {
         op: &'static str,
         device: String,
         prop: &'static str,
-        value: ZValue<'static>,
+        value: Variant<'static>,
     ) {
         if !self.bluez_target(client, &id, op, &device, DEVICE) {
             return;
@@ -2216,7 +2219,7 @@ fn pair_then_connect(c: &Connection, id: &str, op: &str, device: &str) -> String
     // lists auto-trust on pair as not working; the network popup trusts a
     // paired device it connects for the same reason (NetworkPopup.qml,
     // btConnect).
-    if let Err(e) = bus::set_prop(c, BLUEZ, device, DEVICE, "Trusted", ZValue::from(true)) {
+    if let Err(e) = bus::set_prop(c, BLUEZ, device, DEVICE, "Trusted", Variant::from(true)) {
         eprintln!("jayos-bluetooth: trusting {device}: {} {}", e.name, e.message);
     }
     let mut extra = Map::new();
@@ -2247,10 +2250,10 @@ fn run_batch(
     cancelled: &AtomicBool,
     tx: &Sender<Event>,
 ) {
-    let mut args: HashMap<&str, ZValue> = HashMap::new();
-    args.insert("Target", ZValue::from("opp"));
+    let mut args: HashMap<&str, Variant> = HashMap::new();
+    args.insert("Target", Variant::from("opp"));
     if let Some(s) = source {
-        args.insert("Source", ZValue::from(s));
+        args.insert("Source", Variant::from(s));
     }
     let session: OwnedObjectPath = match bus::call(
         c,
@@ -2283,7 +2286,7 @@ fn run_batch(
         .and_then(|m| {
             let obexd = m.header().sender().map(|s| s.as_str().to_string());
             m.body()
-                .deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
+                .deserialize::<(OwnedObjectPath, HashMap<String, OwnedVariant>)>()
                 .map(|(transfer, props)| (transfer, props, obexd))
                 .map_err(BusError::from)
         });
