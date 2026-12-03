@@ -1861,7 +1861,10 @@ impl Core {
     /// asks for a pick -- the chooser would open underneath it otherwise --
     /// so the client the reply goes to has usually gone, and a notice is what
     /// the shell turns into a notification.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the reply's address, the notice's subject and the error: no one struct holds them"
+    )]
     fn send_refused(
         &mut self,
         client: u64,
@@ -2238,7 +2241,10 @@ fn pair_then_connect(c: &Connection, id: &str, op: &str, device: &str) -> String
 /// One `send`: a session, the files in order, and the session removed at the
 /// end whatever happened. Overskride never removes it: RemoveSession is
 /// defined in its src/obex/obex_utils.rs:36-47 and called nowhere.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the batch thread's whole input, which its closure moves in when it is spawned"
+)]
 fn run_batch(
     c: &Connection,
     batch: u64,
