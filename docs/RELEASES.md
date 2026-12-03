@@ -72,8 +72,9 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/package-release.sh jayos-bluetooth <version> --apply`.
 
 The first is 1.0.0, the version the crate had in JayOS's workspace when it
-moved. Until it is made and pinned, JayOS's recipe pins none, and JayOS
-cannot build this package.
+moved, and it is made: `v1.0.0`, a signed tag on `main` at `2fcdd5c`. JayOS's
+recipe pins it by that tag and that commit, and JayOS vendors that commit's
+`contract/` and `share/` files.
 
 ## What has run, and what has only been read
 
@@ -113,5 +114,5 @@ RUN, on 2026-11-12, in a container that is not Arch:
 
 Read, not run: makepkg, which this container does not have, so neither recipe
 has run under it; pacman installing what it makes; the workflow on GitHub's
-runners; `gh release create` against GitHub; and a release of this
-repository, of which none exists yet.
+runners; and `gh release create` against GitHub. The release, `v1.0.0`, was
+made after this run, and this record does not cover its making.
