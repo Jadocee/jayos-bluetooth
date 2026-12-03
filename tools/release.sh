@@ -5,8 +5,8 @@
 #   tools/release.sh            dry run: the version, the commit, and every refusal
 #   tools/release.sh --apply    the signed tag vVERSION, made, checked and pushed
 #
-# Run by the owner, in their checkout, on an up-to-date main, after VERSION
-# says the version to release. docs/RELEASES.md is the account.
+# Run in a checkout that holds the release key, on an up-to-date main, after
+# VERSION says the version to release. docs/RELEASES.md is the account.
 #
 # Exit status: 0 tagged, or would tag; 1 refused, with the reason; 2 could
 # not run -- a bad flag, no checkout, an origin that did not answer.
@@ -16,21 +16,19 @@
 # names -- and JayOS's suites hold its Bluetooth page, its installer's BlueZ
 # step and its doctor to that release's contract/ and share/, vendored by its
 # `tools/package-release.sh jayos-bluetooth`. The daemon came here from JayOS
-# on 2026-11-12, by the owner's call "Move all Bluetooth related stuff (except
-# UI/QML) into jayos-bluetooth", released from the first, by the owner's call
-# of the same day, "Add releases to jayos-bluetooth and jayos-sony-xm5": a
-# recipe that built whatever main held at the moment of the build would let
-# two machines a day apart hold two packages under one version, which is why
-# jayos-audio's recipe stopped doing so the same morning.
+# with everything of Bluetooth's but what draws it, and has had releases from
+# the first: a recipe that built whatever main held at the moment of the build
+# would let two machines a day apart hold two packages under one version,
+# which is why jayos-audio's recipe had stopped doing so.
 #
 # A DRY RUN BY DEFAULT, like JayOS's tools/release.sh and its installers: it
 # says the version and every refusal it would make, and changes nothing but
 # the remote-tracking refs `git fetch` updates, which it needs to know the
 # releases that exist rather than the ones this clone has seen.
 #
-# THE OWNER SIGNS, HERE. The release workflow (.github/workflows/release.yml)
-# holds no key: a workflow that could tag would be one that could sign as the
-# owner. It checks what it is handed and publishes the release's page.
+# THE RELEASE IS SIGNED HERE. The release workflow (.github/workflows/release.yml)
+# holds no key: a workflow that could tag would be one that could sign with
+# the release key. It checks what it is handed and publishes the release's page.
 #
 # WHAT IT REFUSES, each before anything is tagged:
 #
@@ -156,7 +154,7 @@ git show refs/remotes/origin/main:.github/allowed_signers >"$SIGNERS" 2>/dev/nul
 [[ -n "$(release_signers_keys "$SIGNERS")" ]] \
     || refuse ".github/allowed_signers on origin/main holds no key yet" \
         "every release is refused until the public half of your signing key is in it" \
-        "(docs/RELEASES.md, \"The owner's steps\")"
+        "(docs/RELEASES.md, \"The steps taken by hand\")"
 
 # ── the check, over the commit ───────────────────────────────────────────────
 WORKTREE=$(mktemp -d "${TMPDIR:-/tmp}/jayos-bluetooth-release-tree.XXXXXX") || cannot "no temporary directory"

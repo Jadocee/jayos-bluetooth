@@ -10,16 +10,15 @@ and files sent and received through obexd. One daemon talks to BlueZ and
 obexd over D-Bus and speaks JSON lines to its clients. `jayos-bluetooth send`
 does the sending from a terminal or a file manager.
 
-It moved here from JayOS's `rust/crates/jayos-bluetooth` on 2026-11-12, by the
-owner's call: "Move all Bluetooth related stuff (except UI/QML) into
-jayos-bluetooth from JayOS". What moved is everything that is not drawn: the
-daemon, its tests, and the settings a headset's audio depends on -- the two
+It moved here from JayOS's `rust/crates/jayos-bluetooth` on 2026-11-12. What
+moved is everything that is not drawn: the daemon, its tests, and the settings
+a headset's audio depends on -- the two
 WirePlumber drop-ins in `share/wireplumber/` and BlueZ's `main.conf` in
 `share/bluetooth/`. What stayed is JayOS's: the control room's Bluetooth
 page, the pairing prompts, the network popup's Bluetooth tab, the bar's pill
 and the island, the model that turns the daemon's state into their words
 (`ts/src/bluetooth/BluetoothModel.ts` there), the doctor, and the installer
-step that puts `main.conf` in place. JayOS's `docs/BLUETOOTH.md` is the
+step that puts `main.conf` in place. JayOS's `docs/features/BLUETOOTH.md` is the
 account of those, and the paths below that are not this repository's --
 `services/BluetoothService.qml`, `settings/BluetoothPage.qml`,
 `network/NetworkPopup.qml`, `ts/`, `tools/`, `install.d/` -- are JayOS's.
@@ -77,10 +76,12 @@ headers, and its object server answers an agent call while another call on the
 same connection is still outstanding — which is exactly the shape of pairing,
 where the daemon's own `Pair` makes BlueZ call back into the daemon's agent.
 The cost was measured on a probe crate before it was taken: 48 crates new to
-the workspace and about 72 seconds of a cold release build. `zbus = "5.13"`
-resolves to 5.13.2 under `resolver = "3"` in `Cargo.toml`, which picks
-versions the declared Rust can build: zbus from 5.14 needs Rust 1.87, and the
-crate declares 1.85.
+the workspace and about 72 seconds of a cold release build. `zbus = "6.6"`
+resolves to 6.6.0, which needs Rust 1.89, the floor `Cargo.toml` declares, and
+`resolver = "3"` there picks only versions that floor can build. zbus 6 has no
+blocking API, so the daemon's threads, which are plain threads, wait for it
+inside `zbus::block_on`, on a runtime of their own; the agents' methods are
+the daemon's only code that zbus calls (`src/bus.rs`).
 
 ## How it is put together
 
@@ -175,7 +176,7 @@ files* is set to.
 question it makes BlueZ ask has to be forwarded by the same loop that is waiting
 for it, so `Pair`, `Connect`, `CreateSession` and the portal each run on a
 thread of their own. The agent methods are `async` and await the answer: a
-blocking one stalls zbus's executor, and BlueZ's `Cancel` then cannot be
+blocking one stalls zbus's runtime, and BlueZ's `Cancel` then cannot be
 delivered at all. That was shown twice rather than assumed — by the probe the
 design started from, and by a mutation of the crate, under which the
 passkey-then-Cancel case times out.
@@ -195,9 +196,9 @@ when it comes back the daemon fetches everything again and registers again.
 
 ## Audio while discovering
 
-**A scan stops while audio streams, and starts again when it ends.** The
-owner's report of 2026-11-12 was a WH-1000XM5 whose audio lagged and cut out
-frequently. While BlueZ discovers it runs an inquiry on BR/EDR and an LE scan
+**A scan stops while audio streams, and starts again when it ends.** On
+2026-11-12 a WH-1000XM5's audio lagged and cut out frequently. While BlueZ
+discovers it runs an inquiry on BR/EDR and an LE scan
 beside it, at full duty (src/adapter.c's discovery, and the kernel's
 interleaved discovery in `net/bluetooth/hci_sync.c`; read, not run), and the
 controller has one radio: every inquiry window is time an A2DP link is not
@@ -233,15 +234,16 @@ setting, so nothing here changes it unasked.
 **Run:** `discovery_yields_to_audio_streaming_over_the_adapter` in
 `tests/daemon.rs`, against the mock BlueZ with a mock `MediaTransport1` --
 idle, pending, active, idle again, removed, a scan asked for over a stream,
-and the interest given back by a client leaving and by the owner -- and
+and the interest given back by a client leaving and by the shell's own
+`scan off` -- and
 `audio_streams_only_where_a_transport_under_the_adapter_is_acquired` in
 `src/model.rs`. Mutated on 2026-11-12, eight changes -- the start held back
 no longer, a `State` change, an arrival and a removal each ignored, a
 held-back scan stopped on `scan off` and on a client leaving, `pending` not
 counted, and the adapter's prefix without its slash -- each failed one of the
 two, and each was restored. **Read, not run:** BlueZ, PipeWire and WirePlumber
-themselves, and a headset. Whether these were the causes on the owner's
-machine is for the machine to say: `pw-top` shows the sink's quantum under
+themselves, and a headset. Whether these were the causes of that headset's
+lag is for a machine it plays on to say: `pw-top` shows the sink's quantum under
 QUANT and its underruns under ERR.
 
 ## Everything overskride does, and where it is now
@@ -260,7 +262,7 @@ third is what has been done here to the second.
 | Rename the adapter | The page's name field | Executed |
 | — | *Accept pairing from other devices*, the adapter's `Pairable` | Executed |
 | Discovery for as long as the window is open; *Refresh* restarts it | *Look for devices*, on while the page is open. The interest is the page's own, and discovery stops when its last interested client has gone. There is no refresh: the list follows BlueZ's signals | Executed: a scan released when its client disconnects, and started again when the adapter powers back on |
-| A row: the alias, or "Unknown Device"; a connected icon; an RSSI icon | A glyph, the name as plain text, chips for Connected, Paired, Trusted and Blocked, the battery, and four signal bars at overskride's thresholds | Executed: the model; the page under Qt |
+| A row: the alias, or "Unknown Device"; a connected icon; an RSSI icon | A glyph, the name as plain text, chips for Connected, Paired, Trusted and Blocked, the battery, and four signal bars, one for each of −90, −80, −70 and −60 dBm the reading reaches | Executed: the model; the page under Qt |
 | Sorted: unknown last, then connected, trusted, RSSI **weakest first**, name | Connected, paired, trusted, named before unknown, **stronger signal first** with no reading last, then name and address | Executed, and mutation-tested |
 | *Hide Unknown Devices*, for rows added after it is switched on | *Hide unnamed devices*, applied to the whole list at once, and never to a paired or connected device | Executed |
 | The device page: icon, alias, a Connected switch with a spinner | The row opens in place: Connect or Disconnect, Pair or Cancel, with the daemon's `busy` while a command is in flight | Executed: the crate; the page under Qt |
@@ -618,7 +620,7 @@ every start and whenever one changes.
 | `bluetoothReceiveDir` | `""` | *Save received files to* | empty is the XDG download folder |
 | `bluetoothHideUnknown` | `false` | *Hide unnamed devices* | leaves out devices that advertise only an address, here and in the network popup's tab; paired and connected ones always show |
 
-`docs/SETTINGS.md` has them with the other rows.
+JayOS's `docs/reference/SETTINGS.md` has them with the other rows.
 
 ## BlueZ's main.conf, which was never read
 
@@ -638,7 +640,7 @@ file there, and two packages cannot own one path. JayOS's
 as root, compares byte for byte so that a run with it in place calls no
 `sudo`, keeps the file it replaces once as `main.conf.jayos-orig`, and
 restarts a running bluetoothd with `try-restart` to read it; JayOS's
-`docs/BLUETOOTH.md` has that step and the doctor that reads the effective
+`docs/features/BLUETOOTH.md` has that step and the doctor that reads the effective
 `[General] Experimental` back. An upgrade of bluez leaves the installed file
 in place and puts upstream's beside it as `.pacnew`.
 

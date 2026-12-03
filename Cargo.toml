@@ -1,15 +1,15 @@
 [package]
 name = "jayos-bluetooth"
 description = "Bluetooth manager for the JayOS shell: BlueZ adapters and devices, a pairing agent, and OBEX file transfer"
-# VERSION says the same; tests/shell/test-version.sh holds the two equal,
+# VERSION says the same; tests/shell/test-packaging.sh holds the two equal,
 # since a release is VERSION's and the binary reports this one.
 version = "1.0.0"
 edition = "2021"
-# jayos's workspace floor, which this crate was built under before the move.
-rust-version = "1.85"
+# The newest Rust any dependency declares: zbus 6's.
+rust-version = "1.89"
 license = "MIT"
-# The MSRV-aware resolver: zbus 5.14 and later declare Rust 1.87, and this
-# keeps a fresh resolution at 5.13 under the 1.85 floor above.
+# The MSRV-aware resolver: a fresh resolution takes no release of a dependency
+# that declares a Rust newer than the floor above.
 resolver = "3"
 repository = "https://github.com/Jadocee/jayos-bluetooth"
 
@@ -20,14 +20,23 @@ libc = "0.2"
 # D-Bus: BlueZ and obexd have no other interface, and a pairing agent or a
 # file agent is an object they call back. Pure Rust, so no libdbus headers at
 # build time. default-features off with the two features spelled out, so a
-# future default (tokio, say) cannot arrive unasked; 5.13 because 5.14 and
-# later need Rust 1.87 -- the resolver below holds that.
-zbus = { version = "5.13", default-features = false, features = ["async-io", "blocking-api"] }
-# The one-shot channel an agent method parks on while a person decides. Already
-# in zbus's own tree; a std channel cannot be awaited, and an agent method that
-# blocks its thread stalls zbus's executor and leaves BlueZ's Cancel
-# unanswerable.
+# future default (tokio, say) cannot arrive unasked: default-rt, zbus's own
+# runtime, which zbus::block_on runs on the thread that calls it, and service,
+# for the two agents.
+zbus = { version = "6.6", default-features = false, features = ["default-rt", "service"] }
+# The Stream trait zbus's MessageStream implements, so that a thread can wait
+# for its next message. Already in zbus's own tree.
+futures-core = "0.3"
+# The one-shot channel an agent method parks on while a person decides. A std
+# channel cannot be awaited, and an agent method that blocks its thread stalls
+# the zbus runtime that serves it and leaves BlueZ's Cancel unanswerable. It
+# and the five crates under it were in zbus 5's tree and are not in zbus 6's.
 async-channel = "2"
+
+[dev-dependencies]
+# The mock bluetoothd and obexd in tests/daemon.rs publish their objects
+# through zbus's ObjectManager, which zbus 6 builds only with this feature.
+zbus = { version = "6.6", default-features = false, features = ["object-manager"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

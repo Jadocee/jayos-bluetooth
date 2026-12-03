@@ -17,9 +17,10 @@
 # whose shape this is.
 #
 # What runs: every script's syntax, the contract against the code, the crate
-# built, its tests -- 76 in its modules and 27 in tests/daemon.rs, which start
+# built, its tests -- 78 in its modules and 28 in tests/daemon.rs, which start
 # the binary against a mock BlueZ and obexd on dbus-daemons of their own --
-# rustfmt's verdict, and then every tests/shell/test-*.sh, test-manager.sh
+# clippy's verdict under the crate's rust-version, rustfmt's verdict, and then
+# every tests/shell/test-*.sh, test-manager.sh
 # over the debug build just made rather than whatever release build an
 # earlier run left. tools/release.sh runs this over a worktree of the commit
 # it is asked to tag, and the release workflow runs it at the tag.
@@ -141,6 +142,16 @@ rust_checks() {
     fi
     env "${link[@]}" cargo build --locked || return 1
     env "${link[@]}" cargo test --locked || return 1
+    # clippy, warnings refused, under the rust-version Cargo.toml declares:
+    # its incompatible_msrv lint names a call that version does not have, so
+    # the floor the manifest states is one the code keeps. A counted skip
+    # where clippy is not installed, as rustfmt's below.
+    if cargo clippy --version >/dev/null 2>&1; then
+        env "${link[@]}" cargo clippy --locked --all-targets -- -D warnings || return 1
+        echo "  clippy finds nothing, the crate's rust-version among it"
+    else
+        echo "  skip clippy not exercised: cargo clippy is not installed"
+    fi
     if cargo fmt --version >/dev/null 2>&1; then
         cargo fmt --check || return 1
         echo "  the crate is formatted as rustfmt.toml says"

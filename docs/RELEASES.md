@@ -7,13 +7,13 @@ and the checkout recipe's `pkgver` say the same, which
 else: its recipe, `pkgbuilds/jayos-bluetooth/PKGBUILD` there, pins one by tag
 and by commit, and its suites hold its Bluetooth page, its installer's BlueZ
 step and its doctor to the same release's `contract/` and `share/`, which it
-vendors. The owner's call of 2026-11-12, "Add releases to jayos-bluetooth and
-jayos-sony-xm5", the day the daemon moved here: a recipe that built whatever
-`main` held at the moment of the build would let two machines a day apart
-hold two packages under one version, and JayOS's copy of the contract name a
-commit `main` had moved past -- the reason jayos-audio's recipe stopped doing
-so the same morning. The scripts here are jayos-audio's, with the name
-changed, so one key and one habit sign all three.
+vendors. jayos-bluetooth has had releases since 2026-11-12, the day the
+daemon moved here: a recipe that built whatever `main` held at the moment of
+the build would let two machines a day apart hold two packages under one
+version, and JayOS's copy of the contract name a commit `main` had moved past
+-- the reason jayos-audio's recipe stopped doing so the same morning. The
+scripts here are jayos-audio's, with the name changed, so one key and one
+habit sign all three.
 
 ## Making one
 
@@ -45,6 +45,10 @@ it -- on `main`, and that `VERSION` at the tag is its version;
 commits since the release before it, counting only tags that verify as
 releases; and `publish` makes the GitHub release with them.
 
+Ubuntu's runner has no mold, the linker the recipe builds with, so the
+workflow installs it from Ubuntu's archive before the check. Without it the
+check links with Rust's own linker and lists that link as not exercised.
+
 Then, in JayOS, `tools/package-release.sh jayos-bluetooth <version> --apply`
 pins the release: it fetches the tag, verifies it against JayOS's own
 `.github/allowed_signers`, writes its version and commit into the recipe, and
@@ -53,7 +57,7 @@ vendors its `contract/` and `share/` files into
 change to JayOS, made and committed there, and its suites say whether the
 release still fits.
 
-## The owner's steps
+## The steps taken by hand
 
 Once, before the first release:
 
@@ -72,8 +76,9 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/package-release.sh jayos-bluetooth <version> --apply`.
 
 The first is 1.0.0, the version the crate had in JayOS's workspace when it
-moved. Until it is made and pinned, JayOS's recipe pins none, and JayOS
-cannot build this package.
+moved, and it is made: `v1.0.0`, a signed tag on `main` at `2fcdd5c`. JayOS's
+recipe pins it by that tag and that commit, and JayOS vendors that commit's
+`contract/` and `share/` files.
 
 ## What has run, and what has only been read
 
@@ -112,6 +117,9 @@ RUN, on 2026-11-12, in a container that is not Arch:
   failed.
 
 Read, not run: makepkg, which this container does not have, so neither recipe
-has run under it; pacman installing what it makes; the workflow on GitHub's
-runners; `gh release create` against GitHub; and a release of this
-repository, of which none exists yet.
+has run under it; pacman installing what it makes; and the step that installs
+mold before the check, added on 2026-12-03. The release, `v1.0.0`, was made
+after this run, and this record does not cover its making, but the workflow
+that published it ran on GitHub's runners on 2026-11-16: its check passed
+with one case listed as not exercised, the link through mold, and
+`gh release create` published the release.

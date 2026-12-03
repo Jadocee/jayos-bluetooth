@@ -8,16 +8,15 @@
 //! answer before a subscription made on the returned handle exists.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MsgType;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use zbus::MatchRule;
+use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::bus::{call, BusError};
+use crate::bus::{call, next, BusError};
 use crate::files::file_uri_to_path;
 
 pub const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -55,7 +54,7 @@ pub fn is_unavailable(e: &BusError) -> bool {
 
 /// The response's `uris`, as local paths; anything that is not a local file
 /// is dropped rather than sent.
-pub fn uris_to_paths(results: &HashMap<String, OwnedValue>) -> Vec<PathBuf> {
+pub fn uris_to_paths(results: &HashMap<String, OwnedVariant>) -> Vec<PathBuf> {
     let uris = results
         .get("uris")
         .and_then(|v| v.try_clone().ok())
@@ -77,23 +76,22 @@ pub fn pick(conn: &Connection, title: &str, token: &str) -> Result<Picked, BusEr
     // (match_rule/mod.rs, `matches`), which is what the check on the
     // portal's unique name below is for. libportal and GTK subscribe the
     // same way, and GLib's CVE-2024-34397 was this mistake.
-    let subscribe = |path: &str| -> Result<MessageIterator, BusError> {
+    let subscribe = |path: &str| -> Result<MessageStream, BusError> {
         let rule = MatchRule::builder()
             .msg_type(MsgType::Signal)
             .sender(PORTAL)
-            .and_then(|b| b.interface("org.freedesktop.portal.Request"))
-            .and_then(|b| b.member("Response"))
-            .and_then(|b| b.path(path.to_string()))
-            .map_err(BusError::from)?
-            .build();
-        Ok(MessageIterator::for_match_rule(rule, conn, Some(8))?)
+            .interface("org.freedesktop.portal.Request")
+            .member("Response")
+            .path(path.to_string())
+            .build()?;
+        Ok(zbus::block_on(MessageStream::for_match_rule(rule, conn, NonZeroUsize::new(8)))?)
     };
-    let mut iter = subscribe(&handle)?;
+    let mut stream = subscribe(&handle)?;
 
-    let mut options: HashMap<&str, Value> = HashMap::new();
-    options.insert("handle_token", Value::from(token));
-    options.insert("multiple", Value::from(true));
-    options.insert("modal", Value::from(true));
+    let mut options: HashMap<&str, Variant> = HashMap::new();
+    options.insert("handle_token", Variant::from(token));
+    options.insert("multiple", Variant::from(true));
+    options.insert("modal", Variant::from(true));
     let reply = call(
         conn,
         PORTAL,
@@ -106,7 +104,7 @@ pub fn pick(conn: &Connection, title: &str, token: &str) -> Result<Picked, BusEr
     if returned.as_str() != handle {
         // A portal older than handle_token returns a handle of its own; the
         // late subscription is the best that can be done with one.
-        iter = subscribe(returned.as_str())?;
+        stream = subscribe(returned.as_str())?;
     }
     // The connection that answered OpenFile is the one that owns the request
     // and emits its Response.
@@ -116,16 +114,19 @@ pub fn pick(conn: &Connection, title: &str, token: &str) -> Result<Picked, BusEr
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for msg in iter.flatten() {
-            if msg.header().sender().map(|s| s.as_str()) != Some(portal.as_str()) {
-                continue;
+        zbus::block_on(async move {
+            while let Some(msg) = next(&mut stream).await {
+                let Ok(msg) = msg else { continue };
+                if msg.header().sender().map(|s| s.as_str()) != Some(portal.as_str()) {
+                    continue;
+                }
+                let body = msg.body();
+                if let Ok(r) = body.deserialize::<(u32, HashMap<String, OwnedVariant>)>() {
+                    let _ = tx.send(r);
+                    return;
+                }
             }
-            let body = msg.body();
-            if let Ok(r) = body.deserialize::<(u32, HashMap<String, OwnedValue>)>() {
-                let _ = tx.send(r);
-                return;
-            }
-        }
+        })
     });
     let (code, results) = rx.recv_timeout(PICK_LIMIT).map_err(|_| {
         BusError::new("org.freedesktop.DBus.Error.NoReply", "the file chooser did not answer")
@@ -154,7 +155,7 @@ mod tests {
         let mut r = HashMap::new();
         r.insert(
             "uris".to_string(),
-            OwnedValue::try_from(Value::from(vec![
+            OwnedVariant::try_from(Variant::from(vec![
                 "file:///home/u/a%20b.txt",
                 "https://x/y",
                 "file:///c",

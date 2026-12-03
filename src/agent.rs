@@ -2,13 +2,13 @@
 //! agent on the session bus.
 //!
 //! Every method is `async` and parks on a channel until the core answers.
-//! That is not style. zbus runs a connection's object server on one executor,
-//! and an agent method that blocked its thread waiting for a person would
-//! stall it -- BlueZ's `Cancel` would then queue behind the very request it
-//! cancels, and a Pair would hang until the person answered a dialog BlueZ had
-//! already given up on. tests/daemon.rs holds it: with `wait` below made
-//! blocking, its RequestPasskey-then-Cancel case never gets the Canceled
-//! answer (run on 2026-10-08).
+//! That is not style. zbus serves a connection's calls on one runtime, which
+//! one thread drives at a time, and an agent method that blocked its thread
+//! waiting for a person would stall it -- BlueZ's `Cancel` would then queue
+//! behind the very request it cancels, and a Pair would hang until the person
+//! answered a dialog BlueZ had already given up on. tests/daemon.rs holds it:
+//! with `wait` below made blocking, its RequestPasskey-then-Cancel case never
+//! gets the Canceled answer.
 //!
 //! The methods hold no state. They describe the call to the core thread and
 //! wait for its answer; the core decides what is shown, what is accepted
@@ -19,8 +19,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use zbus::message::Header;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::{interface, Connection};
+use zbus::{interface, Connection, OwnedObjectPath, OwnedVariant};
 
 use crate::daemon::Event;
 use crate::model::{props_from, Props, Val};
@@ -323,7 +322,7 @@ async fn get_all(conn: &Connection, path: &str, iface: &str) -> Option<Props> {
         )
         .await
         .ok()?;
-    let map: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
+    let map: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
     Some(props_from(&map))
 }
 

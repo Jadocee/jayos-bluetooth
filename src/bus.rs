@@ -7,15 +7,28 @@
 //! a reply must carry the name BlueZ sent -- `org.bluez.Error.Failed` with
 //! `br-connection-page-timeout` is the whole diagnosis, and the page maps it
 //! to words.
+//!
+//! zbus has no blocking API, and the daemon's threads are plain threads, so
+//! each of them waits for zbus inside `zbus::block_on`: a call, a
+//! subscription, the next message of a stream. block_on runs the future on
+//! the calling thread. A connection's own work runs on the thread that built
+//! it while that thread is inside block_on, and on a helper thread of zbus's
+//! otherwise, so a thread waiting here holds up no other. It panics inside a
+//! task zbus runs, which is why the agents' methods await rather than call
+//! anything here.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use zbus::blocking::{Connection, MessageIterator};
+use futures_core::Stream;
 use zbus::message::Type as MsgType;
-use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Value};
-use zbus::{DBusError, MatchRule, Message};
+use zbus::{
+    Connection, DBusError, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath,
+    OwnedVariant, Variant,
+};
 
 use crate::model::{props_from, Ifaces, Props};
 
@@ -83,7 +96,7 @@ pub fn call<B>(
 where
     B: serde::Serialize + DynamicType,
 {
-    Ok(conn.call_method(Some(dest), path, Some(iface), method, body)?)
+    Ok(zbus::block_on(conn.call_method(Some(dest), path, Some(iface), method, body))?)
 }
 
 pub fn set_prop(
@@ -92,18 +105,18 @@ pub fn set_prop(
     path: &str,
     iface: &str,
     prop: &str,
-    value: Value<'_>,
+    value: Variant<'_>,
 ) -> Result<(), BusError> {
     call(conn, dest, path, PROPERTIES, "Set", &(iface, prop, value)).map(|_| ())
 }
 
 pub fn get_all(conn: &Connection, dest: &str, path: &str, iface: &str) -> Result<Props, BusError> {
     let reply = call(conn, dest, path, PROPERTIES, "GetAll", &(iface,))?;
-    let map: HashMap<String, OwnedValue> = reply.body().deserialize()?;
+    let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
     Ok(props_from(&map))
 }
 
-type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
 pub fn managed_objects(
     conn: &Connection,
@@ -152,12 +165,15 @@ pub fn decode(msg: &Message) -> Option<Signal> {
     let body = msg.body();
     match member.as_str() {
         "PropertiesChanged" => {
-            let (iface, changed, invalidated): (String, HashMap<String, OwnedValue>, Vec<String>) =
-                body.deserialize().ok()?;
+            let (iface, changed, invalidated): (
+                String,
+                HashMap<String, OwnedVariant>,
+                Vec<String>,
+            ) = body.deserialize().ok()?;
             Some(Signal::Changed { path, iface, changed: props_from(&changed), invalidated })
         }
         "InterfacesAdded" => {
-            let (obj, ifaces): (OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>) =
+            let (obj, ifaces): (OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>) =
                 body.deserialize().ok()?;
             Some(Signal::Added {
                 path: obj.as_str().to_string(),
@@ -186,27 +202,32 @@ pub fn rules(
 ) -> zbus::Result<Vec<MatchRule<'static>>> {
     let mut changed = MatchRule::builder()
         .msg_type(MsgType::Signal)
-        .sender(service.to_string())?
-        .interface(PROPERTIES)?
-        .member("PropertiesChanged")?
-        .path_namespace(namespace.to_string())?;
+        .sender(service.to_string())
+        .interface(PROPERTIES)
+        .member("PropertiesChanged")
+        .path_namespace(namespace.to_string());
     if let Some(a) = arg0 {
-        changed = changed.arg(0, a.to_string())?;
+        changed = changed.arg(0, a.to_string());
     }
     let objects = MatchRule::builder()
         .msg_type(MsgType::Signal)
-        .sender(service.to_string())?
-        .interface(OBJECT_MANAGER)?
-        .path("/")?
-        .build();
+        .sender(service.to_string())
+        .interface(OBJECT_MANAGER)
+        .path("/")
+        .build()?;
     let owner = MatchRule::builder()
         .msg_type(MsgType::Signal)
-        .sender("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .arg(0, service.to_string())?
-        .build();
-    Ok(vec![changed.build(), objects, owner])
+        .sender("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(0, service.to_string())
+        .build()?;
+    Ok(vec![changed.build()?, objects, owner])
+}
+
+/// The next message of `stream`, or None once the connection has closed.
+pub(crate) async fn next(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 /// The bus driver, which alone sends NameOwnerChanged.
@@ -248,26 +269,29 @@ pub fn pump<E: Send + 'static>(
     // only queues. zbus stops reading the socket while any stream's queue is
     // full (connection/socket_reader.rs), and the replies the calls below
     // wait for come through that socket.
-    let stream = MessageIterator::from(conn);
+    let mut stream = MessageStream::from(conn);
     let (raw, received) = std::sync::mpsc::channel::<Message>();
     std::thread::Builder::new()
         .name("qs-bluetooth-bus".into())
         .spawn(move || {
-            for msg in stream.flatten() {
-                if msg.message_type() == MsgType::Signal && raw.send(msg).is_err() {
-                    return;
+            zbus::block_on(async move {
+                while let Some(msg) = next(&mut stream).await {
+                    let Ok(msg) = msg else { continue };
+                    if msg.message_type() == MsgType::Signal && raw.send(msg).is_err() {
+                        return;
+                    }
                 }
-            }
+            })
         })
         .map_err(|e| zbus::Error::Failure(e.to_string()))?;
     for rule in &rules {
-        conn.call_method(
+        zbus::block_on(conn.call_method(
             Some(DRIVER),
             "/org/freedesktop/DBus",
             Some(DRIVER),
             "AddMatch",
             &(rule.to_string(),),
-        )?;
+        ))?;
     }
     // Asked after the AddMatch calls, so any change of owner after this
     // answer is in the stream. A signal queued before it from an owner that

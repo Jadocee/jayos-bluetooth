@@ -215,7 +215,7 @@ impl Drop for Bound {
 /// The 0700 directory already keeps other users out; this is the second
 /// lock, for a directory whose mode somebody loosened, because the socket
 /// answers pairing prompts and a prompt answered by another account is a
-/// device paired without the owner's consent.
+/// device paired without this account's consent.
 pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
     // SAFETY: an all-zero ucred is a valid value to be overwritten.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
