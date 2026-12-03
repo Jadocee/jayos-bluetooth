@@ -2503,9 +2503,21 @@ fn a_daemon_started_while_another_exits_takes_over() {
     let mut c = Proc::spawn(&env, "daemon");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(c.child.try_wait().unwrap(), None, "C gave up while B held the lock");
+    // C is stopped while B dies. Running, C tries the lock every LOCK_POLL,
+    // can take it as soon as B is gone, and can be between clearing B's
+    // socket file and binding its own when the file is looked at, so the
+    // check below failed now and then on a loaded machine. C waits for the
+    // lock on its only thread, and a stop already pending lets that thread
+    // finish a flock at most, never the unlink after it, so the file looked
+    // at is the one B left.
+    let c_pid = libc::pid_t::try_from(c.child.id()).unwrap();
+    // SAFETY: kill has no memory preconditions, and C has not been reaped.
+    assert_eq!(unsafe { libc::kill(c_pid, libc::SIGSTOP) }, 0, "C stops");
     b.child.kill().unwrap();
     b.child.wait().unwrap();
     assert!(socket.exists(), "a killed daemon leaves its socket file");
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(c_pid, libc::SIGCONT) }, 0, "C goes on");
     let v = c.wait("C's first event", |v| v["event"] == "state" || v["event"] == "fatal");
     assert_eq!(v["event"], "state", "C took over from a killed daemon: {v}");
     let (code, v) = status();
