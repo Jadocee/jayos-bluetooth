@@ -7,13 +7,13 @@ and the checkout recipe's `pkgver` say the same, which
 else: its recipe, `pkgbuilds/jayos-bluetooth/PKGBUILD` there, pins one by tag
 and by commit, and its suites hold its Bluetooth page, its installer's BlueZ
 step and its doctor to the same release's `contract/` and `share/`, which it
-vendors. The owner's call of 2026-11-12, "Add releases to jayos-bluetooth and
-jayos-sony-xm5", the day the daemon moved here: a recipe that built whatever
-`main` held at the moment of the build would let two machines a day apart
-hold two packages under one version, and JayOS's copy of the contract name a
-commit `main` had moved past -- the reason jayos-audio's recipe stopped doing
-so the same morning. The scripts here are jayos-audio's, with the name
-changed, so one key and one habit sign all three.
+vendors. jayos-bluetooth has had releases since 2026-11-12, the day the
+daemon moved here: a recipe that built whatever `main` held at the moment of
+the build would let two machines a day apart hold two packages under one
+version, and JayOS's copy of the contract name a commit `main` had moved past
+-- the reason jayos-audio's recipe stopped doing so the same morning. The
+scripts here are jayos-audio's, with the name changed, so one key and one
+habit sign all three.
 
 ## Making one
 
@@ -53,7 +53,7 @@ vendors its `contract/` and `share/` files into
 change to JayOS, made and committed there, and its suites say whether the
 release still fits.
 
-## The owner's steps
+## The steps taken by hand
 
 Once, before the first release:
 

@@ -1,8 +1,7 @@
 # How this crate is linked when cargo is run in this tree: with mold,
-# https://github.com/rui314/mold, by JayOS's owner's call of 2026-11-13, "use
-# https://github.com/rui314/mold for building rust". mold's README measures it
-# ahead of GNU ld, gold and LLD on large programs; that is read, and no timing
-# of this crate was taken.
+# https://github.com/rui314/mold, as JayOS's own Rust is. mold's README
+# measures it ahead of GNU ld, gold and LLD on large programs; that is read,
+# and no timing of this crate was taken.
 #
 # AS A LINK ARGUMENT TO THE C COMPILER, which is the linker rustc drives on this
 # target: `-fuse-ld=mold` has gcc (12.1 or later) or clang run ld.mold in

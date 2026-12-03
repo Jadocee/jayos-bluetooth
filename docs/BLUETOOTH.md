@@ -10,16 +10,15 @@ and files sent and received through obexd. One daemon talks to BlueZ and
 obexd over D-Bus and speaks JSON lines to its clients. `jayos-bluetooth send`
 does the sending from a terminal or a file manager.
 
-It moved here from JayOS's `rust/crates/jayos-bluetooth` on 2026-11-12, by the
-owner's call: "Move all Bluetooth related stuff (except UI/QML) into
-jayos-bluetooth from JayOS". What moved is everything that is not drawn: the
-daemon, its tests, and the settings a headset's audio depends on -- the two
+It moved here from JayOS's `rust/crates/jayos-bluetooth` on 2026-11-12. What
+moved is everything that is not drawn: the daemon, its tests, and the settings
+a headset's audio depends on -- the two
 WirePlumber drop-ins in `share/wireplumber/` and BlueZ's `main.conf` in
 `share/bluetooth/`. What stayed is JayOS's: the control room's Bluetooth
 page, the pairing prompts, the network popup's Bluetooth tab, the bar's pill
 and the island, the model that turns the daemon's state into their words
 (`ts/src/bluetooth/BluetoothModel.ts` there), the doctor, and the installer
-step that puts `main.conf` in place. JayOS's `docs/BLUETOOTH.md` is the
+step that puts `main.conf` in place. JayOS's `docs/features/BLUETOOTH.md` is the
 account of those, and the paths below that are not this repository's --
 `services/BluetoothService.qml`, `settings/BluetoothPage.qml`,
 `network/NetworkPopup.qml`, `ts/`, `tools/`, `install.d/` -- are JayOS's.
@@ -197,9 +196,9 @@ when it comes back the daemon fetches everything again and registers again.
 
 ## Audio while discovering
 
-**A scan stops while audio streams, and starts again when it ends.** The
-owner's report of 2026-11-12 was a WH-1000XM5 whose audio lagged and cut out
-frequently. While BlueZ discovers it runs an inquiry on BR/EDR and an LE scan
+**A scan stops while audio streams, and starts again when it ends.** On
+2026-11-12 a WH-1000XM5's audio lagged and cut out frequently. While BlueZ
+discovers it runs an inquiry on BR/EDR and an LE scan
 beside it, at full duty (src/adapter.c's discovery, and the kernel's
 interleaved discovery in `net/bluetooth/hci_sync.c`; read, not run), and the
 controller has one radio: every inquiry window is time an A2DP link is not
@@ -235,15 +234,16 @@ setting, so nothing here changes it unasked.
 **Run:** `discovery_yields_to_audio_streaming_over_the_adapter` in
 `tests/daemon.rs`, against the mock BlueZ with a mock `MediaTransport1` --
 idle, pending, active, idle again, removed, a scan asked for over a stream,
-and the interest given back by a client leaving and by the owner -- and
+and the interest given back by a client leaving and by the shell's own
+`scan off` -- and
 `audio_streams_only_where_a_transport_under_the_adapter_is_acquired` in
 `src/model.rs`. Mutated on 2026-11-12, eight changes -- the start held back
 no longer, a `State` change, an arrival and a removal each ignored, a
 held-back scan stopped on `scan off` and on a client leaving, `pending` not
 counted, and the adapter's prefix without its slash -- each failed one of the
 two, and each was restored. **Read, not run:** BlueZ, PipeWire and WirePlumber
-themselves, and a headset. Whether these were the causes on the owner's
-machine is for the machine to say: `pw-top` shows the sink's quantum under
+themselves, and a headset. Whether these were the causes of that headset's
+lag is for a machine it plays on to say: `pw-top` shows the sink's quantum under
 QUANT and its underruns under ERR.
 
 ## Everything overskride does, and where it is now
@@ -620,7 +620,7 @@ every start and whenever one changes.
 | `bluetoothReceiveDir` | `""` | *Save received files to* | empty is the XDG download folder |
 | `bluetoothHideUnknown` | `false` | *Hide unnamed devices* | leaves out devices that advertise only an address, here and in the network popup's tab; paired and connected ones always show |
 
-`docs/SETTINGS.md` has them with the other rows.
+JayOS's `docs/reference/SETTINGS.md` has them with the other rows.
 
 ## BlueZ's main.conf, which was never read
 
@@ -640,7 +640,7 @@ file there, and two packages cannot own one path. JayOS's
 as root, compares byte for byte so that a run with it in place calls no
 `sudo`, keeps the file it replaces once as `main.conf.jayos-orig`, and
 restarts a running bluetoothd with `try-restart` to read it; JayOS's
-`docs/BLUETOOTH.md` has that step and the doctor that reads the effective
+`docs/features/BLUETOOTH.md` has that step and the doctor that reads the effective
 `[General] Experimental` back. An upgrade of bluez leaves the installed file
 in place and puts upstream's beside it as `.pacnew`.
 

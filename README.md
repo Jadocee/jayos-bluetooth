@@ -7,9 +7,8 @@ question BlueZ asks, files sent and received -- and speaks JSON lines to its
 clients; and the WirePlumber and BlueZ settings a headset's audio depends on.
 Built for JayOS, usable without it.
 
-It moved here from JayOS on 2026-11-12, by the owner's call "Move all
-Bluetooth related stuff (except UI/QML) into jayos-bluetooth from JayOS". The
-page, the prompts, the popup and the bar's pill that draw it stayed there.
+It moved here from JayOS on 2026-11-12, everything of Bluetooth's but what
+draws it: the page, the prompts, the popup and the bar's pill stayed there.
 Nothing here has met a real adapter: what runs, runs against a mock BlueZ and
 a mock obexd, and `docs/BLUETOOTH.md` says which claims stand on what.
 
@@ -55,8 +54,8 @@ one.
 
 ## Linking
 
-The Rust is linked with [mold](https://github.com/rui314/mold), by JayOS's
-owner's call of 2026-11-13. `packaging/steps.sh` appends `-C
+The Rust is linked with [mold](https://github.com/rui314/mold), as JayOS's
+own is, since 2026-11-13. `packaging/steps.sh` appends `-C
 link-arg=-fuse-ld=mold` to `RUSTFLAGS` for `build` and `check`, after
 makepkg's own and once, and refuses both before cargo where `ld.mold` is not
 found; both recipes name `mold` among their makedepends. `RUSTFLAGS` and not
@@ -74,10 +73,10 @@ makepkg.conf and Arch's mold 3.0.0.
 ## Releases
 
 A release is a signed tag, `vMAJOR.MINOR.PATCH`, on `main`, whose `VERSION`
-says its version; `tools/release.sh` makes it, in the owner's checkout, and
-the release workflow checks and publishes it. JayOS builds a release and
-nothing else. `docs/RELEASES.md` has how, and the owner's steps before the
-first one.
+says its version; `tools/release.sh` makes it, in a checkout that holds the
+release key, and the release workflow checks and publishes it. JayOS builds a
+release and nothing else. `docs/RELEASES.md` has how, and the steps taken by
+hand before the first one.
 
 ## Licence
 

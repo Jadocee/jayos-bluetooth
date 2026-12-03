@@ -1,7 +1,7 @@
 [package]
 name = "jayos-bluetooth"
 description = "Bluetooth manager for the JayOS shell: BlueZ adapters and devices, a pairing agent, and OBEX file transfer"
-# VERSION says the same; tests/shell/test-version.sh holds the two equal,
+# VERSION says the same; tests/shell/test-packaging.sh holds the two equal,
 # since a release is VERSION's and the binary reports this one.
 version = "1.0.0"
 edition = "2021"

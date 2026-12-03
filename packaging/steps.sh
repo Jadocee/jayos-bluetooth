@@ -56,14 +56,14 @@ cargo_env() {
         || die "no Cargo.toml and Cargo.lock in $ROOT, so nothing can be built"
 }
 
-# MOLD LINKS WHAT THIS BUILDS, the release build and the tests, by JayOS's
-# owner's call of 2026-11-13, "use https://github.com/rui314/mold for building
-# rust". As a link argument to the C compiler rustc drives, which takes over
-# from Rust's own LLD (.cargo/config.toml says how, and what was run to show
-# it), and through RUSTFLAGS rather than that file: makepkg.conf sets
-# RUSTFLAGS, and cargo takes that in place of every config's flags. Appended to
-# what is there, once, so makepkg's own flags stay and a flag somebody set
-# already is not repeated.
+# MOLD LINKS WHAT THIS BUILDS, the release build and the tests, as it links
+# JayOS's own Rust (https://github.com/rui314/mold). As a link argument to the
+# C compiler rustc drives, which takes over from Rust's own LLD
+# (.cargo/config.toml says how, and what was run to show it), and through
+# RUSTFLAGS rather than that file: makepkg.conf sets RUSTFLAGS, and cargo
+# takes that in place of every config's flags. Appended to what is there,
+# once, so makepkg's own flags stay and a flag somebody set already is not
+# repeated.
 #
 # Refused before cargo where mold is missing: both recipes name it among their
 # makedepends, so a build without it is one makepkg did not prepare, and it

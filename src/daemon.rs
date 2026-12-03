@@ -1707,11 +1707,10 @@ impl Core {
     /// discovery in net/bluetooth/hci_sync.c). The radio is one radio: every
     /// inquiry window is time an A2DP link is not being served, and a
     /// headset's buffer, a few hundred milliseconds of LDAC at most, runs dry
-    /// -- heard as audio that lags and cuts out, the owner's report of
-    /// 2026-11-12 over a WH-1000XM5. The page scans for as long as it is open
-    /// and the network popup's Bluetooth tab for as long as it is shown, so
-    /// the case is common: opening either to connect the headset, then
-    /// listening with it open.
+    /// -- heard as audio that lags and cuts out, as a WH-1000XM5's did. The
+    /// page scans for as long as it is open and the network popup's Bluetooth
+    /// tab for as long as it is shown, so the case is common: opening either
+    /// to connect the headset, then listening with it open.
     ///
     /// So while a transport under an adapter is acquired -- audio streaming,
     /// or about to -- this daemon stops its discovery there, keeps every

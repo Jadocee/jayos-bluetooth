@@ -16,9 +16,9 @@
 # whole account.
 #
 # Word for word jayos-audio's tools/lib/release.sh but this header, and the
-# same shapes as JayOS's own, so the owner signs all three with one key and one
-# habit; the version is semantic here rather than a date, since JayOS's recipe
-# and contract say which version of this package they were written against.
+# same shapes as JayOS's own, so one key and one habit sign all three; the
+# version is semantic here rather than a date, since JayOS's recipe and
+# contract say which version of this package they were written against.
 
 RELEASE_VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 

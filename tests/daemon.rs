@@ -2275,9 +2275,9 @@ fn count_reaches(log: &Log, line: &str, want: usize) {
 }
 
 /// Discovery is stopped while audio streams over the adapter and started
-/// again when it stops, the client's interest kept throughout -- the
-/// owner's report of 2026-11-12, a WH-1000XM5 that lagged and cut out, and
-/// `Core::audio_yield`'s account of why a scan does that.
+/// again when it stops, the client's interest kept throughout -- a
+/// WH-1000XM5 that lagged and cut out, and `Core::audio_yield`'s account of
+/// why a scan does that.
 #[test]
 fn discovery_yields_to_audio_streaming_over_the_adapter() {
     let Some(mut rig) = Rig::start() else { return };

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# Releases: tools/release.sh, the owner's signed tag, and
+# Releases: tools/release.sh, the signed tag it makes, and
 # tools/publish-release.sh, what the release workflow checks and publishes.
 #
 # RUN in scratch repositories with keys made here and thrown away: an origin,
-# bare, and the owner's clone of it, holding this repository's three release
+# bare, and a releasing clone of it, holding this repository's three release
 # scripts, a VERSION, an .github/allowed_signers and a tools/check.sh that
 # passes or fails as a file says -- so every refusal is asked of the real
 # scripts over a real git, and every signature is a real ssh-keygen's. No
@@ -43,25 +43,25 @@ says() { if grep -qF -- "$2" <<< "$3"; then pass "$1"; else
 # HOME of its own, and a committer the scratch commits carry.
 export HOME="$WORK/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$WORK/home/.gitconfig"
 mkdir -p "$HOME"
-git config --global user.name owner
-git config --global user.email owner@example.invalid
+git config --global user.name release
+git config --global user.email release@example.invalid
 git config --global init.defaultBranch main
 git config --global commit.gpgsign false
 git config --global advice.detachedHead false
 
-# Two keys: the owner's, which the signers file lists, and a stranger's.
-ssh-keygen -q -t ed25519 -N '' -C owner -f "$WORK/owner" >/dev/null 2>&1 \
+# Two keys: the release key, which the signers file lists, and a stranger's.
+ssh-keygen -q -t ed25519 -N '' -C release -f "$WORK/release-key" >/dev/null 2>&1 \
     && ssh-keygen -q -t ed25519 -N '' -C stranger -f "$WORK/stranger" >/dev/null 2>&1 \
     || { echo "test-release not exercised: ssh-keygen could not make a key" >&2; exit 2; }
-OWNER_LINE="owner@example.invalid namespaces=\"git\" $(cut -d' ' -f1,2 "$WORK/owner.pub")"
+KEY_LINE="release@example.invalid namespaces=\"git\" $(cut -d' ' -f1,2 "$WORK/release-key.pub")"
 
 ORIGIN="$WORK/origin.git"
 CLONE="$WORK/clone"
-# fresh [signers line]: an origin and the owner's clone of it, at VERSION
-# 2.0.0, the signers file holding the line given (the owner's by default,
-# none for ''), and tools/check.sh passing; main pushed.
+# fresh [signers line]: an origin and the releasing clone of it, at VERSION
+# 2.0.0, the signers file holding the line given (the release key's by
+# default, none for ''), and tools/check.sh passing; main pushed.
 fresh() {
-    local line="${1-$OWNER_LINE}"
+    local line="${1-$KEY_LINE}"
     rm -rf "$ORIGIN" "$CLONE"
     git init -q --bare "$ORIGIN"
     git init -q "$CLONE"
@@ -78,7 +78,7 @@ fresh() {
     git -C "$CLONE" remote add origin "$ORIGIN"
     git -C "$CLONE" push -q origin main
     git -C "$CLONE" config gpg.format ssh
-    git -C "$CLONE" config user.signingkey "$WORK/owner.pub"
+    git -C "$CLONE" config user.signingkey "$WORK/release-key.pub"
 }
 release() { (cd "$CLONE" && bash tools/release.sh "$@" 2>&1); }
 remote_tags() { git -C "$ORIGIN" tag --list | paste -sd' ' -; }
@@ -89,7 +89,7 @@ echo
 echo "the signers file and the workflow"
 KEYS=$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/.github/allowed_signers" || true)
 if [[ -z "$KEYS" ]]; then
-    pass "this repository's .github/allowed_signers holds no key yet: every release is refused until the owner adds one"
+    pass "this repository's .github/allowed_signers holds no key yet: every release is refused until one is added"
 else
     check "every key line in .github/allowed_signers carries namespaces=\"git\"" "" \
         "$(grep -v 'namespaces="git"' <<<"$KEYS")"
@@ -177,9 +177,9 @@ OUT=$(release --apply); ST=$?
 check "a key the signers file does not list: refused, and the tag deleted, never pushed" "1|v2.0.0|" \
     "$ST|$(remote_tags)|$(git -C "$CLONE" tag --list v2.0.1)"
 says "saying why" "is not signed by a key origin/main's .github/allowed_signers lists" "$OUT"
-git -C "$CLONE" config user.signingkey "$WORK/owner.pub"
+git -C "$CLONE" config user.signingkey "$WORK/release-key.pub"
 OUT=$(release --apply); ST=$?
-check "and with the owner's key again, 2.0.1 is released" "0|v2.0.0 v2.0.1" "$ST|$(remote_tags)"
+check "and with the release key again, 2.0.1 is released" "0|v2.0.0 v2.0.1" "$ST|$(remote_tags)"
 
 for v in 2.0 v2.0.2 02.0.2 2.0.1 1.9.9; do
     printf '%s\n' "$v" > "$CLONE/VERSION"
@@ -221,7 +221,7 @@ git -C "$CLONE" checkout -q -b side
 printf '2.0.5\n' > "$CLONE/VERSION"; git -C "$CLONE" commit -qam "side"
 git -C "$CLONE" tag -s -m "jayos-bluetooth 2.0.5" v2.0.5 >/dev/null 2>&1
 OUT=$(publish verify v2.0.5); ST=$?
-check "nor one signed by the owner but not on main" 1 "$ST"
+check "nor one signed with the release key but not on main" 1 "$ST"
 says "saying so" "which is not on main" "$OUT"
 git -C "$CLONE" checkout -q main
 git -C "$CLONE" tag -s -m "wrong version" v2.0.6 >/dev/null 2>&1
