@@ -256,6 +256,11 @@ check "and packaging/steps.sh appends the same flag" "1" \
 RUST_STEP=$(sed -n '/^rust_checks() {$/,/^}$/p' "$ROOT/tools/check.sh" | grep -vE '^[[:space:]]*#')
 check "tools/check.sh builds and tests through it, falling back only with no ld.mold, said as a skip" "2|1|1|1" \
     "$(grep -cE '^[[:space:]]+env "\$\{link\[@\]\}" cargo (build|test) --locked \|\| return 1$' <<<"$RUST_STEP")|$(grep -cE '^[[:space:]]+if ! command -v ld\.mold >/dev/null 2>&1; then$' <<<"$RUST_STEP")|$(grep -cE '^[[:space:]]+link=\(RUSTFLAGS=\)$' <<<"$RUST_STEP")|$(grep -cF 'skip linking the crate with mold not exercised' <<<"$RUST_STEP")"
+# And the two verdicts after them, as jayos-moonlander's check.sh has them:
+# clippy over every target with its warnings refused, through the same array,
+# and rustfmt's check, each a counted skip where its tool is not installed.
+check "tools/check.sh refuses clippy's warnings and checks rustfmt's format, each a counted skip without its tool" "1|1|1|1" \
+    "$(grep -cE '^[[:space:]]+env "\$\{link\[@\]\}" cargo clippy --locked --all-targets -- -D warnings \|\| return 1$' <<<"$RUST_STEP")|$(grep -cE '^[[:space:]]+cargo fmt --check \|\| return 1$' <<<"$RUST_STEP")|$(grep -cF '  skip clippy not exercised: cargo clippy is not installed' <<<"$RUST_STEP")|$(grep -cF '  skip rustfmt not exercised: cargo fmt is not installed' <<<"$RUST_STEP")"
 
 echo
 SKIPPED=""
