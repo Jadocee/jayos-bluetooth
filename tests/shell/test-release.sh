@@ -99,6 +99,10 @@ check "the workflow runs on a v* tag alone" "1" "$(grep -cE '^[[:space:]]+tags: 
 check "and verifies it, runs the check, writes the notes and publishes, in that order" \
     "verify|tools/check.sh|notes|publish" \
     "$(grep -oE 'publish-release\.sh (verify|notes|publish)|tools/check\.sh' "$WF" | sed 's/^publish-release\.sh //' | paste -sd'|' -)"
+# Comments left out, so that a comment naming the command cannot stand in for
+# the step.
+check "and installs mold, the linker the recipe builds with, before the check" "mold|tools/check.sh" \
+    "$(grep -vE '^[[:space:]]*#' "$WF" | grep -oE 'apt-get install -y --no-install-recommends mold$|tools/check\.sh$' | sed 's/.* //' | paste -sd'|' -)"
 check "with the checkout pinned by commit, and every branch fetched" "1|1" \
     "$(grep -cE 'uses: actions/checkout@[0-9a-f]{40} ' "$WF")|$(grep -cE '^[[:space:]]+fetch-depth: 0$' "$WF")"
 check "and no secret but the job's own token" "" \

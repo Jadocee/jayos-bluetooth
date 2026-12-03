@@ -45,6 +45,10 @@ it -- on `main`, and that `VERSION` at the tag is its version;
 commits since the release before it, counting only tags that verify as
 releases; and `publish` makes the GitHub release with them.
 
+Ubuntu's runner has no mold, the linker the recipe builds with, so the
+workflow installs it from Ubuntu's archive before the check. Without it the
+check links with Rust's own linker and lists that link as not exercised.
+
 Then, in JayOS, `tools/package-release.sh jayos-bluetooth <version> --apply`
 pins the release: it fetches the tag, verifies it against JayOS's own
 `.github/allowed_signers`, writes its version and commit into the recipe, and
@@ -113,6 +117,9 @@ RUN, on 2026-11-12, in a container that is not Arch:
   failed.
 
 Read, not run: makepkg, which this container does not have, so neither recipe
-has run under it; pacman installing what it makes; the workflow on GitHub's
-runners; and `gh release create` against GitHub. The release, `v1.0.0`, was
-made after this run, and this record does not cover its making.
+has run under it; pacman installing what it makes; and the step that installs
+mold before the check, added on 2026-12-03. The release, `v1.0.0`, was made
+after this run, and this record does not cover its making, but the workflow
+that published it ran on GitHub's runners on 2026-11-16: its check passed
+with one case listed as not exercised, the link through mold, and
+`gh release create` published the release.

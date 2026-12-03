@@ -44,6 +44,14 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: tools/publish-release.sh verify "$TAG"
 
+      # mold, the linker the recipe builds with and the cargo config here
+      # names, so that the check links as a build does. Without it the
+      # check links with Rust's own linker and lists that link as not
+      # exercised. From Ubuntu's archive, which signs it, rather than
+      # through a third party's action.
+      - name: mold, the linker the recipe builds with
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+
       - name: The package's check, at the tag
         run: tools/check.sh
 
