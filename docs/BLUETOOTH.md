@@ -262,7 +262,7 @@ third is what has been done here to the second.
 | Rename the adapter | The page's name field | Executed |
 | — | *Accept pairing from other devices*, the adapter's `Pairable` | Executed |
 | Discovery for as long as the window is open; *Refresh* restarts it | *Look for devices*, on while the page is open. The interest is the page's own, and discovery stops when its last interested client has gone. There is no refresh: the list follows BlueZ's signals | Executed: a scan released when its client disconnects, and started again when the adapter powers back on |
-| A row: the alias, or "Unknown Device"; a connected icon; an RSSI icon | A glyph, the name as plain text, chips for Connected, Paired, Trusted and Blocked, the battery, and four signal bars at overskride's thresholds | Executed: the model; the page under Qt |
+| A row: the alias, or "Unknown Device"; a connected icon; an RSSI icon | A glyph, the name as plain text, chips for Connected, Paired, Trusted and Blocked, the battery, and four signal bars, one for each of −90, −80, −70 and −60 dBm the reading reaches | Executed: the model; the page under Qt |
 | Sorted: unknown last, then connected, trusted, RSSI **weakest first**, name | Connected, paired, trusted, named before unknown, **stronger signal first** with no reading last, then name and address | Executed, and mutation-tested |
 | *Hide Unknown Devices*, for rows added after it is switched on | *Hide unnamed devices*, applied to the whole list at once, and never to a paired or connected device | Executed |
 | The device page: icon, alias, a Connected switch with a spinner | The row opens in place: Connect or Disconnect, Pair or Cancel, with the daemon's `busy` while a command is in flight | Executed: the crate; the page under Qt |
