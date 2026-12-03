@@ -26,6 +26,11 @@
 //! real machine and refused jayos-bluetooth's first release. It clears all
 //! seven now, and a second test holds the list to the code. It is jayos's
 //! file at commit 64b12e6c, comments and all.
+//!
+//! `emit.rs` was carried again from jayos commit bf986f50, which joins the
+//! unknown-option warning's clauses with a comma, since jayos's messages
+//! carry no semicolons. It is jayos's file at that commit but for the doc
+//! link above.
 
 pub mod emit;
 pub mod paths;
