@@ -1333,7 +1333,8 @@ fn progress(
     // again every 150 ms for over a second, and a test speaking for obexd in
     // that time -- `a_signal_from_anyone_but_the_service_is_ignored` sends
     // Transferred 900 -- was overwritten before it looked whenever a loaded
-    // CPU stretched the wait before (found by `check_rust_tests`, 2026-11-07).
+    // CPU stretched the wait before (found by `check_rust_tests` while the
+    // crate lived in JayOS).
     if run == Run::Slow {
         std::thread::sleep(Duration::from_millis(150));
         if t.lock().unwrap().status == "active" {
@@ -2851,7 +2852,7 @@ struct Raw {
 /// GetManagedObjects was never seen and never answered. On a loaded CPU that
 /// was 2 runs in 3 of `a_device_bluez_adds_just_after_answering_the_fetch_is_kept`,
 /// the daemon holding `bluez:false` with its fetch waiting out the call's
-/// 120 s (found by `check_rust_tests`, 2026-11-07).
+/// 120 s (found by `check_rust_tests` while the crate lived in JayOS).
 fn raw_bluez(addr: &str, how: Raw) -> (Connection, Log) {
     let conn = zbus::block_on(zbus::connection::Builder::address(addr).build()).unwrap();
     let c = conn.clone();

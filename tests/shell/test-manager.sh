@@ -7,8 +7,8 @@
 #
 # The binary is target/release/jayos-bluetooth unless JAYOS_BLUETOOTH_BIN names
 # another: packaging/steps.sh's check names the build it has just made. Moved
-# here from jayos's tools/test-bluetooth-manager.sh with the daemon on
-# 2026-11-12; jayos's installer ran it over its own build until then.
+# here from jayos's tools/test-bluetooth-manager.sh with the daemon, and
+# jayos's installer ran it over its own build until then.
 #
 # WHY THIS EXISTS, NEXT TO THE RUST TESTS
 #

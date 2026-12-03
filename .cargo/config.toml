@@ -7,10 +7,10 @@
 # target: `-fuse-ld=mold` has gcc (12.1 or later) or clang run ld.mold in
 # place of its own. Since Rust 1.90 the default here is the LLD that rustup's
 # toolchain carries, which rustc selects with a -fuse-ld of its own, and the C
-# compiler takes the last one it is given, which is this. Run in JayOS on
-# 2026-11-13 under rustc 1.97.0 and mold 2.30.0: a binary linked under the
-# same setting carries "mold 2.30.0" in its .comment section where one linked
-# without it carries "Linker: LLD 22.1.6".
+# compiler takes the last one it is given, which is this. Run in JayOS under
+# rustc 1.97.0 and mold 2.30.0: a binary linked under the same setting
+# carries "mold 2.30.0" in its .comment section where one linked without it
+# carries "Linker: LLD 22.1.6".
 #
 # WHO READS IT: cargo, from the directory it runs in and those above it --
 # tools/check.sh's `cargo build` and `cargo test`, and a build by hand.
