@@ -644,6 +644,28 @@ restarts a running bluetoothd with `try-restart` to read it; JayOS's
 `[General] Experimental` back. An upgrade of bluez leaves the installed file
 in place and puts upstream's beside it as `.pacnew`.
 
+## Host privacy, for controllers paired over LE
+
+Since 1.1.0 the file sets `[General] Privacy = device`. Without host
+privacy the kernel leaves the host's identity key, its IRK and identity
+address, out of the keys it hands over when pairing over Bluetooth LE. An
+Xbox Wireless Controller on BLE firmware 5.x completes that pairing and then
+discards it, so its light keeps flashing and every reconnect fails with "PIN
+or Key Missing" until it is paired again. With privacy on, the kernel hands
+the key over. That account is a report's, read and not run here: no Xbox
+controller has paired with the file.
+
+`device` rather than `network`, or `on`, its other name: BlueZ's own
+`main.conf` says network mode takes advertising only from peers using
+private addresses and "may not be compatible with some legacy devices",
+where device mode takes a peer's identity address as well. The cost is paid
+once. An LE device paired before the file set it holds no key for the host's
+private address and may need pairing again, so JayOS's installer says so when
+it installs a `main.conf` that turns privacy on over one that left it off,
+and an Xbox controller that still flashes is forgotten and paired again.
+Classic Bluetooth, which the headphones' audio and a DualSense use, is not
+affected.
+
 ## The protocol
 
 One JSON object per line, UTF-8, in both directions, on the daemon's stdin and
