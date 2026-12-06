@@ -5,8 +5,9 @@ description = "Bluetooth manager for the JayOS shell: BlueZ adapters and devices
 # since a release is VERSION's and the binary reports this one.
 version = "1.1.0"
 edition = "2021"
-# The newest Rust any dependency declares: zbus 6's.
-rust-version = "1.89"
+# The newest stable, as JayOS's workspace declares. What the crate needs is
+# older: 1.89, zbus 6's floor.
+rust-version = "1.100"
 license = "MIT"
 # The MSRV-aware resolver: a fresh resolution takes no release of a dependency
 # that declares a Rust newer than the floor above.

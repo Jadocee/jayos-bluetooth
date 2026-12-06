@@ -77,8 +77,9 @@ same connection is still outstanding — which is exactly the shape of pairing,
 where the daemon's own `Pair` makes BlueZ call back into the daemon's agent.
 The cost was measured on a probe crate before it was taken: 48 crates new to
 the workspace and about 72 seconds of a cold release build. `zbus = "6.6"`
-resolves to 6.6.0, which needs Rust 1.89, the floor `Cargo.toml` declares, and
-`resolver = "3"` there picks only versions that floor can build. zbus 6 has no
+resolves to 6.6.0, which needs Rust 1.89; `Cargo.toml` declares 1.100, the
+newest stable, and `resolver = "3"` there picks only versions that floor can
+build. zbus 6 has no
 blocking API, so the daemon's threads, which are plain threads, wait for it
 inside `zbus::block_on`, on a runtime of their own; the agents' methods are
 the daemon's only code that zbus calls (`src/bus.rs`).
