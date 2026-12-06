@@ -25,8 +25,8 @@ account of those, and the paths below that are not this repository's --
 
 **What has run here, and what has only been read.** There is no Bluetooth
 adapter, no bluetoothd and no obexd in the container this was built in, so
-everything executed ran against stand-ins. `cargo test` is 105 tests: 77 in
-the crate's modules, and 28 in `tests/daemon.rs` that start the real binary
+everything executed ran against stand-ins. `cargo test` is 108 tests: 79 in
+the crate's modules, and 29 in `tests/daemon.rs` that start the real binary
 against a mock BlueZ and a mock obexd, each on a `dbus-daemon` of its own
 standing in for the system and the session bus.
 `tests/shell/test-manager.sh` is 35 assertions on the binary run the way the
@@ -733,7 +733,7 @@ JayOS's `docs/HELPERS.md` lists them with its other helpers.
 
 ```bash
 tools/check.sh                    # all of it: syntax, the contract, cargo, every suite
-cargo test --locked               # 105: 77 unit, 28 against a mock BlueZ and obexd
+cargo test --locked               # 108: 79 unit, 29 against a mock BlueZ and obexd
 tests/shell/test-manager.sh       # 35: the binary, with no bus and on an empty one
 tests/shell/test-packaging.sh     # the version, steps.sh package against contract/files.txt
 tests/shell/test-release.sh       # tools/release.sh and tools/publish-release.sh

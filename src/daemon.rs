@@ -2222,7 +2222,10 @@ fn pair_then_connect(c: &Connection, id: &str, op: &str, device: &str) -> String
     // paired device it connects for the same reason (NetworkPopup.qml,
     // btConnect).
     if let Err(e) = bus::set_prop(c, BLUEZ, device, DEVICE, "Trusted", Variant::from(true)) {
-        eprintln!("jayos-bluetooth: trusting {device}: {} {}", e.name, e.message);
+        // Not which device: its object path carries its address, and stderr
+        // is the journal, which is no place to keep the devices a person
+        // pairs. The state shows the device untrusted, which says which.
+        eprintln!("jayos-bluetooth: trusting a device just paired: {} {}", e.name, e.message);
     }
     let mut extra = Map::new();
     match bus::call(c, BLUEZ, device, DEVICE, "Connect", &()) {

@@ -290,6 +290,19 @@ impl Proc {
         self.stdin = None;
     }
 
+    /// What the process has written to stderr so far, once it holds `needle`
+    /// or `WAIT` has passed.
+    fn stderr_once(&self, needle: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let err = self.stderr.lock().map(|s| s.clone()).unwrap_or_default();
+            if err.contains(needle) || Instant::now() >= deadline {
+                return err;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn exit(&mut self, within: Duration) -> Option<i32> {
         let deadline = Instant::now() + within;
         while Instant::now() < deadline {
@@ -527,6 +540,7 @@ struct Dev {
     uuids: Vec<String>,
     passkey: u32,
     connect_error: Option<String>,
+    trust_error: Option<String>,
 }
 
 struct MockDevice {
@@ -692,9 +706,13 @@ impl MockDevice {
     }
 
     #[zbus(property, name = "Trusted")]
-    fn set_trusted(&mut self, v: bool) {
+    fn set_trusted(&mut self, v: bool) -> fdo::Result<()> {
         self.log.push(format!("Set Trusted {v}"));
+        if let Some(message) = self.dev().trust_error.clone() {
+            return Err(fdo::Error::Failed(message));
+        }
         self.dev().trusted = v;
+        Ok(())
     }
 
     #[zbus(property, name = "Blocked")]
@@ -871,6 +889,7 @@ fn dev(address: &str, name: &str, paired: bool, trusted: bool, passkey: u32) -> 
         uuids: vec!["00001105-0000-1000-8000-00805f9b34fb".into()],
         passkey,
         connect_error: None,
+        trust_error: None,
     }))
 }
 
@@ -1896,6 +1915,35 @@ fn pairing_prompts_reach_every_client_and_answers_reach_bluez() {
     // BlueZ releasing the agent is the agent being off.
     assert_eq!(error_name(&rig.bluez.agent_call("Release", ()).recv_timeout(WAIT).unwrap()), "ok");
     d.state("the agent released", |s| s["agent"] == "off");
+}
+
+/// A trust that BlueZ refuses after a pairing is said on stderr, and the line
+/// names no device: a device's object path carries its address, and stderr
+/// is the journal, which is no place to keep which devices a person pairs.
+/// The pairing itself still succeeds, and the device stays untrusted in the
+/// state, which is where a person sees which one it was.
+#[test]
+fn a_trust_refused_after_pairing_is_said_without_the_address() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.bluez.phone.lock().unwrap().trust_error = Some("refused for the test".into());
+    let d = &mut rig.daemon;
+    d.send(json!({"id": "p1", "op": "pair", "device": PHONE}));
+    let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+    let p = prompt_of(&s, "confirm").unwrap();
+    let r = d.ask(json!({"id": "a1", "op": "answer", "prompt": p["id"], "accept": true}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = d.reply("p1");
+    assert_eq!(r["ok"], true, "the pairing stands without the trust: {r}");
+    let s = d.state("the phone paired", |s| device(s, PHONE)["paired"] == true);
+    assert_eq!(device(&s, PHONE)["trusted"], false);
+    let err = d.stderr_once("refused for the test");
+    assert!(
+        err.contains("jayos-bluetooth: trusting") && err.contains("refused for the test"),
+        "{err}"
+    );
+    for address in ["AA:BB:CC:DD:EE:01", "AA_BB_CC_DD_EE_01", "dev_"] {
+        assert!(!err.contains(address), "stderr names the device ({address}):\n{err}");
+    }
 }
 
 #[test]
