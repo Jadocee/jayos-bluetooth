@@ -411,8 +411,7 @@ fn owner_reader(tx: Sender<Event>) {
 fn accept(listener: UnixListener, tx: Sender<Event>) {
     let next = Arc::new(AtomicU64::new(OWNER + 1));
     std::thread::spawn(move || {
-        // SAFETY: getuid cannot fail.
-        let ours = unsafe { libc::getuid() };
+        let ours = crate::control::own_uid();
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             if crate::control::peer_uid(&stream) != Some(ours) {

@@ -51,6 +51,13 @@ pub fn run_dir() -> PathBuf {
     crate::support::paths::run_dir("bluetooth")
 }
 
+/// This process's uid: the owner the run directory must have, and the one
+/// peer the socket answers. One unsafe call for both, where each had its own.
+pub fn own_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
 /// Create `path` as a private directory, or make an existing one private.
 /// A symlink is refused rather than followed, and so is a directory another
 /// user owns: chmodding either would hand this daemon's socket to whoever
@@ -71,8 +78,7 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<fs::File> {
         }
         Err(e) => return Err(e),
     };
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let ours = unsafe { libc::getuid() };
+    let ours = own_uid();
     let owner = dir.metadata()?.uid();
     if owner != ours {
         return Err(std::io::Error::new(
@@ -271,8 +277,7 @@ mod tests {
         let err = Bound::take_in(&run, NOW).err().expect("a second daemon is refused");
         assert_eq!(err.kind(), ErrorKind::AddrInUse);
         let client = connect(&run).unwrap();
-        // SAFETY: getuid cannot fail.
-        assert_eq!(peer_uid(&client), Some(unsafe { libc::getuid() }));
+        assert_eq!(peer_uid(&client), Some(own_uid()));
         drop(first);
         assert!(!run.join(SOCKET).exists(), "the socket goes with the daemon");
         let _ = fs::remove_dir_all(&run);
