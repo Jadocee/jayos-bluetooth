@@ -117,10 +117,10 @@ pub fn unknown_command(program: &str, given: &str, known: &[&str]) -> ExitCode {
 /// not recognise -- a flag or a verb alike.
 ///
 /// Named rather than written into [`unknown_flag`] as a literal, because
-/// several other places have to agree with it: [`unknown_command`],
-/// `jayos-localsend`, whose hand-rolled parser reports through [`unknown_flag`]
-/// but whose sibling usage errors pick their own status, and the three helpers
-/// that never had an `Args` at all. The argument for 2 is on [`unknown_flag`].
+/// several other places have to agree with it: [`unknown_command`], and the
+/// three helpers that never had an `Args` at all. jayos-localsend's
+/// hand-rolled parser reports through [`unknown_flag`] too, in the copy of this
+/// file its package carries. The argument for 2 is on [`unknown_flag`].
 pub const REFUSED: u8 = 2;
 
 /// Report an unrecognised option consistently, and refuse to run.

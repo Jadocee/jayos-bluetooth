@@ -29,8 +29,9 @@
 //!
 //! `emit.rs` was carried again from jayos commit bf986f50, which joins the
 //! unknown-option warning's clauses with a comma, since jayos's messages
-//! carry no semicolons. It is jayos's file at that commit but for the doc
-//! link above.
+//! carry no semicolons, and again from c398cfae, whose one change is to the
+//! comment on `REFUSED`: jayos-localsend is its own package's now. It is
+//! jayos's file at c398cfae but for the doc link above.
 
 pub mod emit;
 pub mod paths;
