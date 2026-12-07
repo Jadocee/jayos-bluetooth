@@ -3,7 +3,7 @@ name = "jayos-bluetooth"
 description = "Bluetooth manager for the JayOS shell: BlueZ adapters and devices, a pairing agent, and OBEX file transfer"
 # VERSION says the same; tests/shell/test-packaging.sh holds the two equal,
 # since a release is VERSION's and the binary reports this one.
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 # The newest stable, as JayOS's workspace declares. What the crate needs is
 # older: 1.89, zbus 6's floor and the release that made File::try_lock, which
