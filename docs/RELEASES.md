@@ -45,6 +45,15 @@ it -- on `main`, and that `VERSION` at the tag is its version;
 commits since the release before it, counting only tags that verify as
 releases; and `publish` makes the GitHub release with them.
 
+The check and the publishing are two jobs. The check builds and runs code
+from crates.io, build scripts and all, so its job's token may read the
+repository and nothing more; only the job after it, which verifies the tag
+again and runs nothing but `tools/publish-release.sh`, holds a token that
+writes. In one job, the token that makes the release was in the runner's
+memory for every build script to read. `tests/shell/test-release.sh` holds
+each job's permissions, the order of the steps and what the publishing job
+runs.
+
 Ubuntu's runner has no mold, the linker the recipe builds with, so the
 workflow installs it from Ubuntu's archive before the check. Without it the
 check links with Rust's own linker and lists that link as not exercised.
@@ -117,9 +126,11 @@ RUN, on 2026-11-12, in a container that is not Arch:
   failed.
 
 Read, not run: makepkg, which this container does not have, so neither recipe
-has run under it; pacman installing what it makes; and the step that installs
-mold before the check, added on 2026-12-03. The release, `v1.0.0`, was made
+has run under it; pacman installing what it makes; the step that installs
+mold before the check, added on 2026-12-03; and the two jobs the workflow has
+been split into since 2026-12-06. The release, `v1.0.0`, was made
 after this run, and this record does not cover its making, but the workflow
 that published it ran on GitHub's runners on 2026-11-16: its check passed
 with one case listed as not exercised, the link through mold, and
-`gh release create` published the release.
+`gh release create` published the release. `v1.1.0`'s run, on 2026-12-04,
+published it too.

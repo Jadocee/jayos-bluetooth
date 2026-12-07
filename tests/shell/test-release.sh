@@ -96,17 +96,32 @@ else
 fi
 WF="$ROOT/.github/workflows/release.yml"
 check "the workflow runs on a v* tag alone" "1" "$(grep -cE '^[[:space:]]+tags: \["v\*"\]$' "$WF")"
-check "and verifies it, runs the check, writes the notes and publishes, in that order" \
-    "verify|tools/check.sh|notes|publish" \
+check "and verifies it, runs the check, verifies it again, writes the notes and publishes, in that order" \
+    "verify|tools/check.sh|verify|notes|publish" \
     "$(grep -oE 'publish-release\.sh (verify|notes|publish)|tools/check\.sh' "$WF" | sed 's/^publish-release\.sh //' | paste -sd'|' -)"
 # Comments left out, so that a comment naming the command cannot stand in for
 # the step.
 check "and installs mold, the linker the recipe builds with, before the check" "mold|tools/check.sh" \
     "$(grep -vE '^[[:space:]]*#' "$WF" | grep -oE 'apt-get install -y --no-install-recommends mold$|tools/check\.sh$' | sed 's/.* //' | paste -sd'|' -)"
-check "with the checkout pinned by commit, and every branch fetched" "1|1" \
+check "with each job's checkout pinned by commit, and every branch fetched" "2|2" \
     "$(grep -cE 'uses: actions/checkout@[0-9a-f]{40} ' "$WF")|$(grep -cE '^[[:space:]]+fetch-depth: 0$' "$WF")"
 check "and no secret but the job's own token" "" \
     "$(grep -oE 'secrets\.[A-Za-z_]+' "$WF" | grep -v '^secrets\.GITHUB_TOKEN$' || true)"
+# The token's reach, job by job: the check builds and runs crates.io's code,
+# so it holds a token that reads; only the job after it, which runs nothing
+# but publish-release.sh, holds one that writes.
+job() { awk -v j="  $1:" '$0 == j { on = 1; next } on && /^  [^ ]/ { on = 0 } on' "$WF" | grep -vE '^[[:space:]]*#'; }
+perms() { awk '/^ *permissions:$/ { on = 1; next } on && /^ +[a-z-]+: (read|write|none)$/ { sub(/^ +/, ""); print; next } { on = 0 }' | paste -sd',' -; }
+CHECK_JOB=$(job check)
+PUBLISH_JOB=$(job publish)
+check "two jobs, check and publish, and publish waits for check" "check|publish|needs: check" \
+    "$(sed -n '/^jobs:$/,$p' "$WF" | grep -oE '^  [a-z]+:$' | tr -d ' :' | paste -sd'|' -)|$(grep -oE '^    needs: check$' <<<"$PUBLISH_JOB" | sed 's/^ *//')"
+check "the workflow's token reads, and so does the check's" "contents: read|contents: read" \
+    "$(sed -n '1,/^jobs:$/p' "$WF" | perms)|$(perms <<<"$CHECK_JOB")"
+check "the publish job's writes, and nothing else's does" "contents: write|1" \
+    "$(perms <<<"$PUBLISH_JOB")|$(grep -cE '^ +[a-z-]+: write$' "$WF")"
+check "the check runs tools/check.sh, and publish runs nothing but publish-release.sh" "1|" \
+    "$(grep -cE 'run: tools/check\.sh$' <<<"$CHECK_JOB")|$(grep -E '^ +run:' <<<"$PUBLISH_JOB" | grep -vE 'run: tools/publish-release\.sh (verify|notes|publish) ' || true)"
 
 # ── the library ──────────────────────────────────────────────────────────────
 echo

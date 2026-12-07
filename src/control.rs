@@ -5,12 +5,13 @@
 //! bind again" is how two daemons come to be running -- two pairing agents
 //! racing for one prompt. `daemon.lock`, held with `flock` for the life of the
 //! process, is the mutex; only its holder may conclude that a socket is
-//! debris. This is `rust/crates/jayos-video/src/control.rs`'s arrangement, and
-//! its comments carry the history of each step; the code is repeated rather
-//! than shared because a crate dependency for one function would link
-//! jayos-video's dependencies into this one. The one departure is that a second
-//! daemon waits a little for the lock (`LOCK_GRACE`) instead of none, because
-//! this daemon's owner is the shell, and a reload overlaps two of them.
+//! debris. This is the jayos-video package's `src/control.rs`'s arrangement,
+//! and its comments carry the history of each step; the code is repeated
+//! rather than shared because a crate dependency for one function would link
+//! jayos-video's dependencies into this one. It departs from it twice: a
+//! second daemon waits a little for the lock (`LOCK_GRACE`) instead of none,
+//! because this daemon's owner is the shell, and a reload overlaps two of
+//! them; and a link at the lock's name is refused rather than followed.
 
 use std::ffi::CString;
 use std::fs;
@@ -50,6 +51,13 @@ pub fn run_dir() -> PathBuf {
     crate::support::paths::run_dir("bluetooth")
 }
 
+/// This process's uid: the owner the run directory must have, and the one
+/// peer the socket answers. One unsafe call for both, where each had its own.
+pub fn own_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
 /// Create `path` as a private directory, or make an existing one private.
 /// A symlink is refused rather than followed, and so is a directory another
 /// user owns: chmodding either would hand this daemon's socket to whoever
@@ -70,8 +78,7 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<fs::File> {
         }
         Err(e) => return Err(e),
     };
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let ours = unsafe { libc::getuid() };
+    let ours = own_uid();
     let owner = dir.metadata()?.uid();
     if owner != ours {
         return Err(std::io::Error::new(
@@ -112,12 +119,17 @@ impl Bound {
         let dir_fd = dir.as_raw_fd();
 
         let c_lock = c_name(LOCK)?;
+        // O_NOFOLLOW: a link at the lock's name is refused, not followed. The
+        // directory is this user's and 0700 by now, but need not have been
+        // when the link was made, and opening a link's target read-write --
+        // a device, a FIFO, a file anywhere this user may write -- opens
+        // something the daemon never chose, and creates it where it is not.
         // SAFETY: dir_fd is a valid directory descriptor; c_lock outlives the call.
         let lock_fd = unsafe {
             libc::openat(
                 dir_fd,
                 c_lock.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 0o600,
             )
         };
@@ -135,9 +147,12 @@ impl Bound {
         // and a daemon without the lock is the two-agent case this file exists
         // to prevent. The bind stays below, after the lock: only the holder
         // may decide that a socket is debris.
+        //
+        // try_lock is flock(LOCK_EX|LOCK_NB) on Linux, the call this made of
+        // libc's before std had it, so it is the same lock an older daemon
+        // holds across an upgrade's reload.
         let deadline = Instant::now() + grace;
-        // SAFETY: flock's only precondition is a valid descriptor.
-        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        while lock.try_lock().is_err() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(std::io::Error::new(
@@ -262,8 +277,7 @@ mod tests {
         let err = Bound::take_in(&run, NOW).err().expect("a second daemon is refused");
         assert_eq!(err.kind(), ErrorKind::AddrInUse);
         let client = connect(&run).unwrap();
-        // SAFETY: getuid cannot fail.
-        assert_eq!(peer_uid(&client), Some(unsafe { libc::getuid() }));
+        assert_eq!(peer_uid(&client), Some(own_uid()));
         drop(first);
         assert!(!run.join(SOCKET).exists(), "the socket goes with the daemon");
         let _ = fs::remove_dir_all(&run);
@@ -317,6 +331,26 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(run.join(SOCKET)).unwrap(), b"not a socket");
         let _ = fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn a_link_at_the_lock_is_refused_and_its_target_left_alone() {
+        let run = scratch("locklink");
+        fs::create_dir_all(&run).unwrap();
+        let target = run.with_extension("target");
+        let _ = fs::remove_file(&target);
+        std::os::unix::fs::symlink(&target, run.join(LOCK)).unwrap();
+        let err = Bound::take_in(&run, NOW).err().expect("a link at the lock is refused");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert!(!target.exists(), "the link's target was made through it");
+        assert!(!run.join(SOCKET).exists(), "a socket was bound without the lock");
+        // A target that is there is not taken for the lock either.
+        fs::write(&target, b"theirs").unwrap();
+        let err = Bound::take_in(&run, NOW).err().expect("still refused");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        let _ = fs::remove_dir_all(&run);
+        let _ = fs::remove_file(&target);
     }
 
     #[test]
