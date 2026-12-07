@@ -22,7 +22,7 @@
 # that edits itself in a checkout is a recipe whose diff nobody can read.
 
 pkgname=jayos-bluetooth
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=1
 pkgdesc="The JayOS shell's Bluetooth manager: BlueZ adapters and devices, a pairing agent, OBEX file transfer, and the WirePlumber and BlueZ settings a headset needs"
 arch=('x86_64' 'aarch64')
