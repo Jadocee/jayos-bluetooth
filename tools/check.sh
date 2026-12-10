@@ -17,7 +17,7 @@
 # whose shape this is.
 #
 # What runs: every script's syntax, the contract against the code, the crate
-# built, its tests -- 79 in its modules and 29 in tests/daemon.rs, which start
+# built, its tests -- 79 in its modules and 30 in tests/daemon.rs, which start
 # the binary against a mock BlueZ and obexd on dbus-daemons of their own --
 # clippy's verdict under the crate's rust-version, rustfmt's verdict, and then
 # every tests/shell/test-*.sh, test-manager.sh

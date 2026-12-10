@@ -1632,6 +1632,15 @@ impl Core {
         }
         let paired = self.model.bool(&device, DEVICE, "Paired") == Some(true);
         let adapter = self.model.device_adapter(&device);
+        let opening = Opening {
+            adapter: adapter.clone(),
+            pairable: self.model.bool(&adapter, ADAPTER, "Pairable") == Some(true),
+            timeout: self
+                .model
+                .int(&adapter, ADAPTER, "PairableTimeout")
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+        };
         let busy = self.busy_begin(&device, op);
         let tx = self.tx.clone();
         let Some(b) = &self.system else { return };
@@ -1639,8 +1648,8 @@ impl Core {
             let line = match op {
                 // An unpaired device cannot be connected to; pairing first is
                 // what the person meant.
-                "pair" => pair_then_connect(c, &id, op, &device),
-                "connect" if !paired => pair_then_connect(c, &id, op, &device),
+                "pair" => pair_then_connect(c, &id, op, &device, &opening),
+                "connect" if !paired => pair_then_connect(c, &id, op, &device, &opening),
                 _ => {
                     let r = match op {
                         "connect" => bus::call(c, BLUEZ, &device, DEVICE, "Connect", &()),
@@ -2210,9 +2219,60 @@ impl Core {
     }
 }
 
-/// Pair, trust, connect. The reply is ok iff Pair succeeded; whether the
-/// connection that follows worked is reported beside it.
-fn pair_then_connect(c: &Connection, id: &str, op: &str, device: &str) -> String {
+/// A device's adapter as the model had it when its pair was asked for: what
+/// `open_pairing` needs, read on the core thread, where the model is.
+struct Opening {
+    adapter: String,
+    pairable: bool,
+    timeout: u32,
+}
+
+/// Pairing opened on the adapter before this daemon's own Pair.
+///
+/// A Pair made while the adapter's Pairable is off keeps no key. Pairable is
+/// the kernel's bondable setting, and with it off the kernel asks for the
+/// non-bonding exchange in its own IO capability reply, and leaves the
+/// bonding flag and the keys out of an LE pairing request it sends
+/// (net/bluetooth/hci_event.c and smp.c, read in Linux 7.4-rc6). The device
+/// is then paired and not bonded, and BlueZ refuses its next connection
+/// ("Rejected connection from !bonded device", profiles/input/device.c).
+/// Pairable is off more often than it was: the package's main.conf closes it
+/// PairableTimeout seconds after it opens, and JayOS's shell closes it
+/// whenever nothing is looking for devices.
+///
+/// So it goes on first where it is off. Where it is on already, its
+/// PairableTimeout is set again to the value it has, which is what makes
+/// bluetoothd count that timeout from now (property_set_pairable_timeout
+/// and trigger_pairable_timeout, BlueZ's src/adapter.c, read in 5.88): opened
+/// by a search 170 seconds before, it would otherwise close ten seconds into
+/// the pairing. A timeout of 0 has nothing to count. bluetoothd closes it
+/// again PairableTimeout seconds on, as it closes any other opening, so this
+/// leaves the adapter no more open than BlueZ leaves it after an agent
+/// registers.
+///
+/// A refusal is said on stderr and the Pair goes ahead: BlueZ's answer to the
+/// Pair is the one its client hears.
+fn open_pairing(c: &Connection, at: &Opening) {
+    if at.adapter.is_empty() {
+        return;
+    }
+    let r = if !at.pairable {
+        bus::set_prop(c, BLUEZ, &at.adapter, ADAPTER, "Pairable", Variant::from(true))
+    } else if at.timeout > 0 {
+        bus::set_prop(c, BLUEZ, &at.adapter, ADAPTER, "PairableTimeout", Variant::from(at.timeout))
+    } else {
+        Ok(())
+    };
+    if let Err(e) = r {
+        eprintln!("jayos-bluetooth: opening pairing before Pair: {} {}", e.name, e.message);
+    }
+}
+
+/// Pairing opened, then pair, trust, connect. The reply is ok iff Pair
+/// succeeded; whether the connection that follows worked is reported beside
+/// it.
+fn pair_then_connect(c: &Connection, id: &str, op: &str, device: &str, at: &Opening) -> String {
+    open_pairing(c, at);
     if let Err(e) = bus::call(c, BLUEZ, device, DEVICE, "Pair", &()) {
         return protocol::reply_err(id, op, &e.name, &e.message);
     }

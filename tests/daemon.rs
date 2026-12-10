@@ -428,6 +428,7 @@ struct MockAdapter {
     discoverable: bool,
     discoverable_timeout: u32,
     pairable: bool,
+    pairable_timeout: u32,
 }
 
 #[interface(name = "org.bluez.Adapter1")]
@@ -516,7 +517,13 @@ impl MockAdapter {
 
     #[zbus(property, name = "PairableTimeout")]
     fn pairable_timeout(&self) -> u32 {
-        0
+        self.pairable_timeout
+    }
+
+    #[zbus(property, name = "PairableTimeout")]
+    fn set_pairable_timeout(&mut self, v: u32) {
+        self.log.push(format!("Set PairableTimeout {v}"));
+        self.pairable_timeout = v;
     }
 
     #[zbus(property, name = "Discovering")]
@@ -926,6 +933,7 @@ impl Bluez {
                         discoverable: false,
                         discoverable_timeout: 180,
                         pairable: true,
+                        pairable_timeout: 0,
                     },
                 )
                 .serve_at(
@@ -1922,6 +1930,98 @@ fn pairing_prompts_reach_every_client_and_answers_reach_bluez() {
 /// is the journal, which is no place to keep which devices a person pairs.
 /// The pairing itself still succeeds, and the device stays untrusted in the
 /// state, which is where a person sees which one it was.
+/// The daemon's own Pair opens pairing on the device's adapter first: with
+/// Pairable off the kernel would pair without keeping a key (`open_pairing`
+/// in src/daemon.rs). Off, it is turned on; on with a timeout, the timeout is
+/// set again so that bluetoothd counts it from the Pair; on with none,
+/// nothing is touched.
+#[test]
+fn this_daemons_pair_opens_pairing_on_the_adapter_first() {
+    let Some(mut rig) = Rig::start() else { return };
+    let d = &mut rig.daemon;
+    // Each pairing as the person would answer it: the confirm prompt, and
+    // the reply. Pair on a paired device asks again, as BlueZ's does.
+    let pair = |d: &mut Proc, id: &str| {
+        d.send(json!({"id": id, "op": "pair", "device": PHONE}));
+        let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+        let p = prompt_of(&s, "confirm").unwrap();
+        let r = d.ask(
+            json!({"id": format!("{id}a"), "op": "answer", "prompt": p["id"], "accept": true}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(d.reply(id)["ok"], true);
+        d.state("the prompt gone", |s| prompt_of(s, "confirm").is_none());
+    };
+    // Where each Pair of the phone falls in the log.
+    let pairs = |log: &[String]| -> Vec<usize> {
+        log.iter()
+            .enumerate()
+            .filter(|(_, l)| **l == format!("Pair {PHONE}"))
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    // Closed, as JayOS's shell leaves it while nothing is looking.
+    let r = d.ask(json!({"id": "close", "op": "pairable", "adapter": ADAPTER, "on": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    d.state("the adapter closed to pairing", |s| s["adapters"][0]["pairable"] == false);
+    let before = rig.bluez.log.count("Set Pairable true");
+    pair(d, "p1");
+    let log = rig.bluez.log.all();
+    let at_pair = pairs(&log)[0];
+    let opened = log
+        .iter()
+        .rposition(|l| l == "Set Pairable true")
+        .unwrap_or_else(|| panic!("Pairable set true: {log:?}"));
+    assert_eq!(rig.bluez.log.count("Set Pairable true"), before + 1, "{log:?}");
+    assert!(opened < at_pair, "opened before the Pair, not after: {log:?}");
+
+    // Open, with a timeout bluetoothd counts: set again, to the same value.
+    let peer =
+        zbus::block_on(zbus::connection::Builder::address(rig._buses.system.as_str()).build())
+            .unwrap();
+    zbus::block_on(peer.call_method(
+        Some("org.bluez"),
+        ADAPTER,
+        Some("org.freedesktop.DBus.Properties"),
+        "Set",
+        &("org.bluez.Adapter1", "PairableTimeout", Variant::from(180u32)),
+    ))
+    .unwrap();
+    d.state("the timeout read", |s| {
+        s["adapters"][0]["pairableTimeout"] == 180 && s["adapters"][0]["pairable"] == true
+    });
+    pair(d, "p2");
+    let log = rig.bluez.log.all();
+    let at_pair = pairs(&log)[1];
+    let between = &log[pairs(&log)[0]..at_pair];
+    assert_eq!(
+        between.iter().filter(|l| *l == "Set PairableTimeout 180").count(),
+        2,
+        "the test's own set, and the daemon's again before its Pair: {log:?}"
+    );
+    assert!(!between.iter().any(|l| l == "Set Pairable true"), "already open: {log:?}");
+
+    // Open, with no timeout: nothing to count again, nothing set.
+    zbus::block_on(peer.call_method(
+        Some("org.bluez"),
+        ADAPTER,
+        Some("org.freedesktop.DBus.Properties"),
+        "Set",
+        &("org.bluez.Adapter1", "PairableTimeout", Variant::from(0u32)),
+    ))
+    .unwrap();
+    d.state("no timeout", |s| s["adapters"][0]["pairableTimeout"] == 0);
+    let sets = rig.bluez.log.all().len();
+    pair(d, "p3");
+    let log = rig.bluez.log.all();
+    let at_pair = pairs(&log)[2];
+    assert!(
+        !log[sets..at_pair].iter().any(|l| l.starts_with("Set Pairable")),
+        "nothing set before a Pair on an adapter open with no timeout: {log:?}"
+    );
+}
+
 #[test]
 fn a_trust_refused_after_pairing_is_said_without_the_address() {
     let Some(mut rig) = Rig::start() else { return };
@@ -2697,6 +2797,7 @@ fn a_send_on_a_machine_with_two_adapters_names_the_devices_own() {
             discoverable: false,
             discoverable_timeout: 180,
             pairable: true,
+            pairable_timeout: 0,
         },
     ))
     .unwrap();

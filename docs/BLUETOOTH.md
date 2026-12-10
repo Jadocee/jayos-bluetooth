@@ -25,8 +25,8 @@ account of those, and the paths below that are not this repository's --
 
 **What has run here, and what has only been read.** There is no Bluetooth
 adapter, no bluetoothd and no obexd in the container this was built in, so
-everything executed ran against stand-ins. `cargo test` is 108 tests: 79 in
-the crate's modules, and 29 in `tests/daemon.rs` that start the real binary
+everything executed ran against stand-ins. `cargo test` is 109 tests: 79 in
+the crate's modules, and 30 in `tests/daemon.rs` that start the real binary
 against a mock BlueZ and a mock obexd, each on a `dbus-daemon` of its own
 standing in for the system and the session bus.
 `tests/shell/test-manager.sh` is 35 assertions on the binary run the way the
@@ -645,6 +645,70 @@ restarts a running bluetoothd with `try-restart` to read it; JayOS's
 `[General] Experimental` back. An upgrade of bluez leaves the installed file
 in place and puts upstream's beside it as `.pacnew`.
 
+## Found and paired only while looking
+
+Since the release after 1.1.1, `main.conf` bounds how long the machine can be
+found and paired with, and the daemon opens pairing for its own pairings.
+What keeps the machine closed the rest of the time is the client's: JayOS's
+shell turns Discoverable and Pairable off whenever nothing is looking for
+devices (JayOS's `docs/features/BLUETOOTH.md`, *Visible only while
+looking*). This package's half is what holds when no client does.
+
+**The two timeouts.** `DiscoverableTimeout = 180` is how long the adapter
+answers every inquiry with its name once something makes it discoverable,
+and the kernel counts it: BlueZ hands it over with the Set Discoverable
+management command (`property_set_mode`, BlueZ's `src/adapter.c`, read in
+5.88), so it ends on time even when bluetoothd or the program that asked has
+gone. 180 is upstream's own default, stated so that a `main.conf` with 0 --
+discoverable for good -- cannot leave the machine findable by anybody in
+range. `PairableTimeout = 180` closes pairing 180 seconds after it opens,
+whoever opened it, where upstream's default, 0, leaves it open. It matters
+because BlueZ opens pairing itself whenever a pairing agent becomes the
+default (`adapter_set_io_capability`, same file, read): every start of this
+daemon, which registers one, left the machine open to pairing until
+something closed it. The timer is bluetoothd's, so it holds through a client
+that crashes. Through this daemon going, the agent going with it holds too:
+with no default agent left, BlueZ closes pairing itself, as it opened it.
+`AlwaysPairable = false` is upstream's default, stated: true makes every
+adapter pairable from the start, and with no agent registered it answers as
+a device with no input and no output, which the kernel accepts as "just
+works" without asking anybody (`hci_event.c`, Linux 7.4-rc6, read).
+
+**What Pairable off does, and costs.** Pairable is the kernel's bondable
+setting. Off, a device that asks to pair is refused -- the kernel answers its
+IO capability request with "pairing not allowed" -- and a device already
+paired reconnects with the key it has, which is looked for before the
+setting is, on BR/EDR and on LE (`net/bluetooth/hci_event.c` and `smp.c`,
+read). LE advertising is not a third switch: BlueZ advertises only what a
+program registers through `LEAdvertisingManager1`, and gives an
+advertisement without flags of its own the discoverable flag only while the
+adapter is discoverable (`src/advertising.c`, read). Nothing here registers
+one. The cost is on this side: a pairing the machine starts while
+Pairable is off keeps no key, since the kernel asks for the non-bonding
+exchange in its own IO capability reply and leaves the bonding flag and the
+keys out of an LE pairing request (the same two files, read). The device is
+then paired and not bonded, and BlueZ refuses its next connection.
+
+**So the daemon opens pairing for its own Pair.** `pair`, and `connect` on a
+device not yet paired, run `open_pairing` (`src/daemon.rs`) before Pair: on
+the device's adapter, Pairable is set where it is off, and where it is on
+with a timeout, PairableTimeout is set again to the value it has, which is
+what makes bluetoothd count it from now (`property_set_pairable_timeout` and
+`trigger_pairable_timeout`, `src/adapter.c`, read) -- opened by a search 170
+seconds before, it would otherwise close ten seconds into the pairing. With
+no timeout there is nothing to count, and nothing is set. bluetoothd closes
+it again as it closes any other opening, so the adapter is no more open than
+BlueZ leaves it after an agent registers. A refusal is said on stderr, and
+the Pair goes ahead.
+
+**Run:** `this_daemons_pair_opens_pairing_on_the_adapter_first` in
+`tests/daemon.rs`, against the mock BlueZ: closed, then open with a timeout,
+then open with none. Mutated, six changes -- the opening dropped, made after
+Pair, its timeout branch dropped or taken at 0, the adapter read as always
+pairable, and the empty-adapter guard turned round -- each failed it, and
+each was restored. **Read, not run:** BlueZ and the kernel themselves, every
+claim above about them, and a device pairing.
+
 ## Host privacy, for controllers paired over LE
 
 Since 1.1.0 the file sets `[General] Privacy = device`. Without host
@@ -733,7 +797,7 @@ JayOS's `docs/HELPERS.md` lists them with its other helpers.
 
 ```bash
 tools/check.sh                    # all of it: syntax, the contract, cargo, every suite
-cargo test --locked               # 108: 79 unit, 29 against a mock BlueZ and obexd
+cargo test --locked               # 109: 79 unit, 30 against a mock BlueZ and obexd
 tests/shell/test-manager.sh       # 35: the binary, with no bus and on an empty one
 tests/shell/test-packaging.sh     # the version, steps.sh package against contract/files.txt
 tests/shell/test-release.sh       # tools/release.sh and tools/publish-release.sh
