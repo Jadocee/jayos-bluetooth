@@ -28,6 +28,7 @@ use serde_json::{json, Map, Value};
 use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::agent::{AgentEvent, ObexAgent, Owner, PairingAgent};
+use crate::bond::{self, Request, Trust, Waiting};
 use crate::bus::{self, BusError, Signal, BLUEZ, OBEX};
 use crate::discovery::{Change, Interest};
 use crate::files::{self, DirEnv};
@@ -88,6 +89,14 @@ pub enum Event {
         origin: Origin,
         on: bool,
         result: Result<Option<String>, BusError>,
+    },
+    /// A `Pair` of the daemon's own came back ok. Whether the device is
+    /// trusted is the core's to decide, from the `Bonded` its model holds;
+    /// `done` closes once the trust is set or not coming soon, which is
+    /// when `pair` goes on to `Connect`.
+    Paired {
+        device: String,
+        done: Sender<()>,
     },
     Reply {
         client: u64,
@@ -242,6 +251,8 @@ struct Core {
     obex: Slot,
     obex_retry: Option<Instant>,
     prompts: Book,
+    /// Devices the daemon paired that are not bonded yet; see `paired`.
+    bonds: Waiting<Sender<()>>,
     transfers: Transfers,
     interest: Interest,
     /// Adapters somebody wants scanning whose discovery this daemon is
@@ -319,6 +330,7 @@ pub fn run() -> u8 {
         obex: Slot { status: "absent", ..Slot::default() },
         obex_retry: None,
         prompts: Book::default(),
+        bonds: Waiting::default(),
         transfers: Transfers::default(),
         interest: Interest::default(),
         yielded: BTreeSet::new(),
@@ -549,6 +561,7 @@ impl Core {
     fn next_deadline(&self) -> Option<Instant> {
         [
             self.prompts.next_deadline(),
+            self.bonds.next_deadline(),
             self.transfers.next_deadline(),
             self.throttle.deadline(),
             self.obex_retry,
@@ -565,6 +578,11 @@ impl Core {
                 p.time_out();
             }
             self.state_now();
+        }
+        for _ in self.bonds.take_expired(now) {
+            // Not which device: stderr is the journal, which is no place to
+            // keep the devices a person pairs.
+            eprintln!("jayos-bluetooth: a device paired without a bond is left untrusted");
         }
         if self.transfers.expire(now) {
             self.changed();
@@ -733,6 +751,7 @@ impl Core {
             Event::Obex(s) => self.obex_signal(s),
             Event::BluezObjects(generation, found) => self.bluez_objects(generation, found),
             Event::Registered { origin, on, result } => self.registered(origin, on, result),
+            Event::Paired { device, done } => self.paired(device, done),
             Event::Reply { client, line, busy } => {
                 if let Some((device, seq)) = busy {
                     self.busy_end(&device, seq);
@@ -862,6 +881,9 @@ impl Core {
         // Nothing streams through a bluetoothd that is gone, and the next
         // one's transports decide afresh in bluez_objects.
         self.yielded.clear();
+        // The keys of a bluetoothd that is gone are not this one's to vouch
+        // for: a device waited for pairs again, and is waited for again.
+        self.bonds.clear();
         self.agent.registered = false;
         self.agent.pending = false;
         self.agent.stuck = false;
@@ -928,7 +950,13 @@ impl Core {
             Signal::Owner { name, owner } if name == BLUEZ => {
                 self.forget_fetches();
                 match owner {
-                    Some(_) => self.refetch_bluez(),
+                    // Handed straight to another bluetoothd: that one's
+                    // bonds are its own pairings, not the daemon's, as for
+                    // one that comes back after a gap (`bluez_gone`).
+                    Some(_) => {
+                        self.bonds.clear();
+                        self.refetch_bluez();
+                    }
                     None => self.bluez_gone(),
                 }
             }
@@ -945,6 +973,8 @@ impl Core {
             Signal::Changed { path, iface, changed, invalidated } => {
                 let was_powered = self.model.bool(&path, ADAPTER, "Powered");
                 let paired = iface == DEVICE && changed.get("Paired") == Some(&Val::Bool(true));
+                let unpaired = iface == DEVICE && changed.get("Paired") == Some(&Val::Bool(false));
+                let bond = iface == DEVICE && changed.contains_key("Bonded");
                 let powered_on =
                     iface == ADAPTER && changed.get("Powered") == Some(&Val::Bool(true));
                 let stream = iface == TRANSPORT && changed.contains_key("State");
@@ -956,6 +986,14 @@ impl Core {
                 }
                 if powered_on && was_powered != Some(true) && self.interest.wanted(&path) {
                     self.start_discovery(path.clone(), None);
+                }
+                // A pairing undone while its bond was awaited is not the
+                // pairing that bond would be for.
+                if unpaired {
+                    self.bonds.take(&path);
+                }
+                if bond {
+                    self.settle_bonds();
                 }
                 if paired && !self.prompts.take_display_for(&path).is_empty() {
                     self.state_now();
@@ -988,6 +1026,7 @@ impl Core {
                 if stream {
                     self.audio_yield();
                 }
+                self.settle_bonds();
                 self.changed();
             }
         }
@@ -1275,6 +1314,21 @@ impl Core {
                     let _ = responder.try_send(Answer::Reject);
                     return;
                 }
+                let bonded = self.model.bool(&device, DEVICE, "Bonded");
+                let trusted = self.model.bool(&device, DEVICE, "Trusted");
+                match bond::request(kind, bonded, trusted) {
+                    Request::Ask => {}
+                    Request::Accept => {
+                        let _ = responder.try_send(Answer::Accept(String::new()));
+                        return;
+                    }
+                    Request::Refuse(why) => {
+                        // Not which device: stderr is the journal.
+                        eprintln!("jayos-bluetooth: refused unasked: {why}");
+                        let _ = responder.try_send(Answer::Reject);
+                        return;
+                    }
+                }
                 let subject = self.subject(&device);
                 self.prompts.open(kind, subject, details, responder, now, now_ms);
                 self.state_now();
@@ -1308,6 +1362,62 @@ impl Core {
                 self.state_now();
             }
         }
+    }
+
+    // ── bonds ──
+
+    /// A `Pair` of the daemon's own worked: trust the device if it is
+    /// bonded, wait for the bond if it is not yet, and never where BlueZ
+    /// does not say. Trust after a pairing is what lets the device
+    /// reconnect and open its services without a question, and the pairing
+    /// alone does not keep the keys that make that safe; see `bond`.
+    fn paired(&mut self, device: String, done: Sender<()>) {
+        if !self.model.has(&device, DEVICE) {
+            return;
+        }
+        match bond::trust_for(self.model.bool(&device, DEVICE, "Bonded")) {
+            Trust::Now => self.trust(device, Some(done)),
+            Trust::Wait => self.bonds.wait(&device, Some(done), Instant::now()),
+            Trust::Refuse(why) => {
+                eprintln!("jayos-bluetooth: a device just paired is left untrusted: {why}")
+            }
+        }
+    }
+
+    /// Trust each device waited for whose `Bonded` has turned true, and stop
+    /// waiting for one that is gone. Called on a change of `Bonded` and on a
+    /// removal. Not on a fetch of the whole tree: that comes only with a
+    /// bluetoothd new to the daemon, which has ended every wait first.
+    fn settle_bonds(&mut self) {
+        for device in self.bonds.devices() {
+            if !self.model.has(&device, DEVICE) {
+                self.bonds.take(&device);
+            } else if self.model.bool(&device, DEVICE, "Bonded") == Some(true) {
+                if let Some(done) = self.bonds.take(&device) {
+                    self.trust(device, done);
+                }
+            }
+        }
+    }
+
+    /// Set `Trusted` on a device the model says is bonded, on the bus's
+    /// worker, and close `done` once BlueZ has answered.
+    fn trust(&mut self, device: String, done: Option<Sender<()>>) {
+        let Some(b) = &self.system else { return };
+        b.run(move |c| {
+            if let Err(e) = bus::set_prop(c, BLUEZ, &device, DEVICE, "Trusted", Variant::from(true))
+            {
+                // Not which device: its object path carries its address, and
+                // stderr is the journal, which is no place to keep the
+                // devices a person pairs. The state shows the device
+                // untrusted, which says which.
+                eprintln!(
+                    "jayos-bluetooth: trusting a device just paired: {} {}",
+                    e.name, e.message
+                );
+            }
+            drop(done);
+        });
     }
 
     // ── receiving ──
@@ -1350,10 +1460,16 @@ impl Core {
                 Subject { device: String::new(), address: destination.clone(), name: String::new() }
             }
         };
-        let trusted =
-            device.as_deref().and_then(|d| self.model.bool(d, DEVICE, "Trusted")) == Some(true);
+        // Trusted and bonded both: a device trusted before trust waited for
+        // a bond, or by another program, is asked like any other.
+        let unasked = device.as_deref().is_some_and(|d| {
+            bond::bonded_and_trusted(
+                self.model.bool(d, DEVICE, "Bonded"),
+                self.model.bool(d, DEVICE, "Trusted"),
+            )
+        });
         let file = files::sanitise(name.as_deref().unwrap_or(""));
-        if self.config.files == Files::Trusted && trusted {
+        if self.config.files == Files::Trusted && unasked {
             match self.push_target(&file) {
                 Ok(path) => {
                     self.receive(&transfer, &subject, &file, &path, size);
@@ -1506,6 +1622,15 @@ impl Core {
             | Op::Remove { device }
             | Op::CancelPair { device } => self.device_call(client, id, name, device),
             Op::Trust { device, on } => {
+                // Giving trust needs a bond, as the daemon's own trust after
+                // `pair` does; taking it away never does.
+                if on && self.bluez_problem(&device, DEVICE).is_none() {
+                    let bonded = self.model.bool(&device, DEVICE, "Bonded");
+                    if let Some((error, message)) = bond::trust_refusal(bonded) {
+                        self.reply_err(client, &id, name, error, message);
+                        return;
+                    }
+                }
                 self.device_set(client, id, name, device, "Trusted", Variant::from(on))
             }
             Op::Block { device, on } => {
@@ -1639,8 +1764,8 @@ impl Core {
             let line = match op {
                 // An unpaired device cannot be connected to; pairing first is
                 // what the person meant.
-                "pair" => pair_then_connect(c, &id, op, &device),
-                "connect" if !paired => pair_then_connect(c, &id, op, &device),
+                "pair" => pair_then_connect(c, &tx, &id, op, &device),
+                "connect" if !paired => pair_then_connect(c, &tx, &id, op, &device),
                 _ => {
                     let r = match op {
                         "connect" => bus::call(c, BLUEZ, &device, DEVICE, "Connect", &()),
@@ -2210,21 +2335,29 @@ impl Core {
     }
 }
 
-/// Pair, trust, connect. The reply is ok iff Pair succeeded; whether the
-/// connection that follows worked is reported beside it.
-fn pair_then_connect(c: &Connection, id: &str, op: &str, device: &str) -> String {
+/// Pair, trust once bonded, connect. The reply is ok iff Pair succeeded;
+/// whether the connection that follows worked is reported beside it.
+fn pair_then_connect(
+    c: &Connection,
+    tx: &Sender<Event>,
+    id: &str,
+    op: &str,
+    device: &str,
+) -> String {
     if let Err(e) = bus::call(c, BLUEZ, device, DEVICE, "Pair", &()) {
         return protocol::reply_err(id, op, &e.name, &e.message);
     }
-    // Trusted so the device can reconnect without asking. Overskride's README
-    // lists auto-trust on pair as not working; the network popup trusts a
-    // paired device it connects for the same reason (NetworkPopup.qml,
-    // btConnect).
-    if let Err(e) = bus::set_prop(c, BLUEZ, device, DEVICE, "Trusted", Variant::from(true)) {
-        // Not which device: its object path carries its address, and stderr
-        // is the journal, which is no place to keep the devices a person
-        // pairs. The state shows the device untrusted, which says which.
-        eprintln!("jayos-bluetooth: trusting a device just paired: {} {}", e.name, e.message);
+    // Trusted so the device can reconnect without asking -- but only once
+    // BlueZ says it is bonded, which the core decides from its model
+    // (`Core::paired`). A Pair can return before the PropertiesChanged that
+    // says Bonded reaches the core, so the core waits for it, and this waits
+    // a little for the core: the trust set before Connect spares the person
+    // a question about each profile the device opens as it connects. A
+    // device that is not bonded by then is connected untrusted, and trusted
+    // later if its bond comes.
+    let (done_tx, done) = mpsc::channel::<()>();
+    if tx.send(Event::Paired { device: device.to_string(), done: done_tx }).is_ok() {
+        let _ = done.recv_timeout(bond::TRUST_GRACE);
     }
     let mut extra = Map::new();
     match bus::call(c, BLUEZ, device, DEVICE, "Connect", &()) {

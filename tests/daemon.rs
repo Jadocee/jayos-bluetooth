@@ -36,6 +36,8 @@ const ADAPTER: &str = "/org/bluez/hci0";
 const PHONE: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01";
 const HEADSET: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02";
 const BARE: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_03";
+/// Added by the one test that needs a bluetoothd older than `Bonded`.
+const OLD: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_04";
 const AGENT: &str = "/org/jayos/bluetooth/agent";
 
 // ── the scratch directory and the buses ─────────────────────────────────────
@@ -525,6 +527,17 @@ impl MockAdapter {
     }
 }
 
+/// When a pairing's keys are stored, which is when BlueZ says `Bonded`.
+#[derive(Clone, Copy, PartialEq)]
+enum Bond {
+    /// In the PropertiesChanged that says `Paired`.
+    WithPairing,
+    /// Never: a pairing that kept no key.
+    Never,
+    /// That long after `Pair` has returned, in a PropertiesChanged of its own.
+    After(Duration),
+}
+
 #[derive(Clone)]
 struct Dev {
     address: String,
@@ -532,6 +545,8 @@ struct Dev {
     alias: String,
     icon: String,
     paired: bool,
+    bonded: bool,
+    bond: Bond,
     trusted: bool,
     blocked: bool,
     connected: bool,
@@ -572,52 +587,81 @@ async fn emit_changed(
     .unwrap();
 }
 
+/// BlueZ's Pair asks the agent and only returns once it has answered -- on
+/// the caller's own connection, while the caller is still inside Pair. Then
+/// `Paired`, and `Bonded` as the device's `bond` says; a bluetoothd older
+/// than `Bonded` (`reports_bond` false) never says it.
+async fn mock_pair(
+    conn: &Connection,
+    hdr: &Header<'_>,
+    log: &Log,
+    agent: &AgentSlot,
+    d: &Arc<Mutex<Dev>>,
+    reports_bond: bool,
+) -> Result<(), BluezError> {
+    let path = hdr.path().unwrap().as_str().to_string();
+    log.push(format!("Pair {path}"));
+    let Some((sender, agent)) = agent.lock().unwrap().clone() else {
+        return Err(BluezError::AuthenticationRejected("no agent".into()));
+    };
+    let passkey = d.lock().unwrap().passkey;
+    let reply = conn
+        .call_method(
+            Some(sender.as_str()),
+            agent.as_str(),
+            Some("org.bluez.Agent1"),
+            "RequestConfirmation",
+            &(ObjectPath::try_from(path.as_str()).unwrap(), passkey),
+        )
+        .await;
+    match reply {
+        Ok(_) => {
+            log.push("RequestConfirmation answered ok");
+            let bond = d.lock().unwrap().bond;
+            let mut changed = HashMap::from([("Paired", Variant::from(true))]);
+            {
+                let mut dev = d.lock().unwrap();
+                dev.paired = true;
+                if reports_bond && bond == Bond::WithPairing {
+                    dev.bonded = true;
+                    changed.insert("Bonded", Variant::from(true));
+                }
+            }
+            emit_changed(conn, &path, "org.bluez.Device1", changed).await;
+            if let (true, Bond::After(after)) = (reports_bond, bond) {
+                // As BlueZ's key store reaching device_set_bonded after the
+                // pairing has completed: on a thread, so Pair returns first.
+                let (conn, log, d) = (conn.clone(), log.clone(), d.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    d.lock().unwrap().bonded = true;
+                    log.push("Bonded true");
+                    zbus::block_on(emit_changed(
+                        &conn,
+                        &path,
+                        "org.bluez.Device1",
+                        HashMap::from([("Bonded", Variant::from(true))]),
+                    ));
+                });
+            }
+            Ok(())
+        }
+        Err(zbus::Error::MethodError(name, _, _)) => {
+            log.push(format!("RequestConfirmation answered {}", name.as_str()));
+            Err(BluezError::AuthenticationRejected(name.as_str().to_string()))
+        }
+        Err(e) => Err(BluezError::Failed(e.to_string())),
+    }
+}
+
 #[interface(name = "org.bluez.Device1")]
 impl MockDevice {
-    /// BlueZ's Pair asks the agent and only returns once it has answered --
-    /// on the caller's own connection, while the caller is still inside Pair.
     async fn pair(
         &self,
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] hdr: Header<'_>,
     ) -> Result<(), BluezError> {
-        let path = hdr.path().unwrap().as_str().to_string();
-        self.log.push(format!("Pair {path}"));
-        let Some((sender, agent)) = self.agent.lock().unwrap().clone() else {
-            return Err(BluezError::AuthenticationRejected("no agent".into()));
-        };
-        let passkey = self.dev().passkey;
-        let reply = conn
-            .call_method(
-                Some(sender.as_str()),
-                agent.as_str(),
-                Some("org.bluez.Agent1"),
-                "RequestConfirmation",
-                &(ObjectPath::try_from(path.as_str()).unwrap(), passkey),
-            )
-            .await;
-        match reply {
-            Ok(_) => {
-                self.log.push("RequestConfirmation answered ok");
-                self.dev().paired = true;
-                emit_changed(
-                    conn,
-                    &path,
-                    "org.bluez.Device1",
-                    HashMap::from([
-                        ("Paired", Variant::from(true)),
-                        ("Bonded", Variant::from(true)),
-                    ]),
-                )
-                .await;
-                Ok(())
-            }
-            Err(zbus::Error::MethodError(name, _, _)) => {
-                self.log.push(format!("RequestConfirmation answered {}", name.as_str()));
-                Err(BluezError::AuthenticationRejected(name.as_str().to_string()))
-            }
-            Err(e) => Err(BluezError::Failed(e.to_string())),
-        }
+        mock_pair(conn, &hdr, &self.log, &self.agent, &self.d, true).await
     }
 
     async fn connect(
@@ -697,7 +741,7 @@ impl MockDevice {
 
     #[zbus(property, name = "Bonded")]
     fn bonded(&self) -> bool {
-        self.dev().paired
+        self.dev().bonded
     }
 
     #[zbus(property, name = "Trusted")]
@@ -770,6 +814,60 @@ impl MockDevice {
     #[zbus(property, name = "Modalias")]
     fn modalias(&self) -> String {
         "bluetooth:v004Cp0001d0001".into()
+    }
+
+    #[zbus(property, name = "Adapter")]
+    fn adapter(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(ADAPTER).unwrap()
+    }
+}
+
+/// A device as a bluetoothd older than 5.65 exports it: pairable and
+/// trustable, with no `Bonded` property at all.
+struct MockOldDevice {
+    log: Log,
+    agent: AgentSlot,
+    d: Arc<Mutex<Dev>>,
+}
+
+#[interface(name = "org.bluez.Device1")]
+impl MockOldDevice {
+    async fn pair(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> Result<(), BluezError> {
+        mock_pair(conn, &hdr, &self.log, &self.agent, &self.d, false).await
+    }
+
+    async fn connect(&self) {
+        self.log.push(format!("Connect {OLD}"));
+    }
+
+    #[zbus(property, name = "Address")]
+    fn address(&self) -> String {
+        self.d.lock().unwrap().address.clone()
+    }
+
+    #[zbus(property, name = "Alias")]
+    fn alias(&self) -> String {
+        self.d.lock().unwrap().alias.clone()
+    }
+
+    #[zbus(property, name = "Paired")]
+    fn paired(&self) -> bool {
+        self.d.lock().unwrap().paired
+    }
+
+    #[zbus(property, name = "Trusted")]
+    fn trusted(&self) -> bool {
+        self.d.lock().unwrap().trusted
+    }
+
+    #[zbus(property, name = "Trusted")]
+    fn set_trusted(&mut self, v: bool) {
+        self.log.push(format!("Set Trusted {v} {OLD}"));
+        self.d.lock().unwrap().trusted = v;
     }
 
     #[zbus(property, name = "Adapter")]
@@ -881,6 +979,10 @@ fn dev(address: &str, name: &str, paired: bool, trusted: bool, passkey: u32) -> 
         alias: name.into(),
         icon: "phone".into(),
         paired,
+        // A device paired before the test is bonded, as one this daemon
+        // paired is: Bond::WithPairing.
+        bonded: paired,
+        bond: Bond::WithPairing,
         trusted,
         blocked: false,
         connected: false,
@@ -1624,6 +1726,24 @@ fn the_initial_state_mirrors_bluez_and_follows_its_changes() {
         device(s, PHONE)["rssi"].is_null() && device(s, PHONE)["txPower"].is_null()
     });
 
+    // Trust needs a bond: the phone has none yet, so `trust` is refused
+    // before BlueZ hears of it, and taking trust away is not.
+    let r = d.ask(json!({"id": "t0", "op": "trust", "device": PHONE, "on": true}));
+    assert_eq!((r["ok"].as_bool(), r["error"].as_str()), (Some(false), Some("not-bonded")), "{r}");
+    assert!(!rig.bluez.log.has("Set Trusted true"), "{:?}", rig.bluez.log.all());
+    let r = d.ask(json!({"id": "t1", "op": "trust", "device": PHONE, "on": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(rig.bluez.log.has("Set Trusted false"));
+    // Bonded, by whatever paired it, it can be trusted.
+    rig.bluez.phone.lock().unwrap().bonded = true;
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Bonded", Variant::from(true))]),
+        vec![],
+    );
+    d.state("the phone bonded", |s| device(s, PHONE)["bonded"] == true);
+
     let ops = [
         (json!({"op": "power", "adapter": ADAPTER, "on": false}), "Set Powered false"),
         (
@@ -1844,15 +1964,15 @@ fn pairing_prompts_reach_every_client_and_answers_reach_bluez() {
     let m = call.recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!(m.body().deserialize::<String>().unwrap(), "1234");
 
-    // AuthorizeService carries its UUID.
+    // AuthorizeService from a device bonded and trusted is let through with
+    // no card, as bluetoothd lets it through itself; the rest of the policy
+    // is `a_service_is_let_through_unasked_only_for_a_bonded_trusted_device`.
     let uuid = "0000110b-0000-1000-8000-00805f9b34fb";
     let call =
         rig.bluez.agent_call("AuthorizeService", (ObjectPath::try_from(HEADSET).unwrap(), uuid));
-    let s = d.state("the service prompt", |s| prompt_of(s, "service").is_some());
-    let p = prompt_of(&s, "service").unwrap();
-    assert_eq!(p["uuid"], uuid);
-    d.ask(json!({"id": "svc", "op": "answer", "prompt": p["id"], "accept": true}));
     assert_eq!(error_name(&call.recv_timeout(WAIT).unwrap()), "ok");
+    assert_eq!(d.ask(json!({"id": "snap-svc", "op": "snapshot"}))["ok"], true);
+    assert_eq!(d.last.as_ref().unwrap()["prompts"], json!([]), "no card for it");
 
     // `connect` on a device that is not paired pairs it first; a pairing the
     // person rejects fails with BlueZ's own error.
@@ -1946,6 +2066,339 @@ fn a_trust_refused_after_pairing_is_said_without_the_address() {
     }
 }
 
+/// Whether `line` is in `log` before the daemon's next job on the system
+/// bus's worker, which runs its property sets in order: a `wake` set after
+/// it has answered, so any trust queued before it has been tried by then.
+fn logged_before_the_next_set(d: &mut Proc, log: &Log, id: &str, line: &str) -> bool {
+    let r = d.ask(json!({"id": id, "op": "wake", "device": HEADSET, "on": true}));
+    assert_eq!(r["ok"], true, "{r}");
+    log.has(line)
+}
+
+/// A pairing whose keys were not kept -- Paired, and Bonded never -- is not
+/// trusted: not after `pair`, not by `trust`, and not when a bond turns up
+/// after the pairing it was awaited for was undone.
+#[test]
+fn a_pairing_that_keeps_no_key_is_never_trusted() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.bluez.phone.lock().unwrap().bond = Bond::Never;
+    let d = &mut rig.daemon;
+    d.send(json!({"id": "p1", "op": "pair", "device": PHONE}));
+    let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+    let p = prompt_of(&s, "confirm").unwrap();
+    d.ask(json!({"id": "a1", "op": "answer", "prompt": p["id"], "accept": true}));
+    let r = d.reply("p1");
+    assert_eq!(
+        r,
+        json!({"event": "reply", "id": "p1", "op": "pair", "ok": true, "connected": true}),
+        "the pairing and the connection stand without the trust"
+    );
+    let s = d.state("paired", |s| device(s, PHONE)["paired"] == true);
+    assert_eq!(
+        (device(&s, PHONE)["bonded"].as_bool(), device(&s, PHONE)["trusted"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert!(rig.bluez.log.has(&format!("Connect {PHONE}")));
+    assert!(
+        !logged_before_the_next_set(d, &rig.bluez.log, "w1", "Set Trusted true"),
+        "trusted on Paired alone: {:?}",
+        rig.bluez.log.all()
+    );
+
+    let r = d.ask(json!({"id": "t1", "op": "trust", "device": PHONE, "on": true}));
+    assert_eq!(r["error"], "not-bonded", "{r}");
+
+    // Another change to the tree while the bond is awaited is not the bond.
+    // Its result is false: the headset keeps its Device1, so the object stays.
+    zbus::block_on(rig.bluez.conn.object_server().remove::<MockBattery, _>(HEADSET)).unwrap();
+    d.state("the headset's battery gone", |s| device(s, HEADSET)["battery"].is_null());
+    assert!(
+        !logged_before_the_next_set(d, &rig.bluez.log, "w3", "Set Trusted true"),
+        "trusted on a change that was not a bond: {:?}",
+        rig.bluez.log.all()
+    );
+
+    // Unpaired while its bond was awaited, then bonded: the bond is not the
+    // pairing's, which is gone, and the daemon does not trust on it.
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Paired", Variant::from(false))]),
+        vec![],
+    );
+    d.state("unpaired", |s| device(s, PHONE)["paired"] == false);
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Bonded", Variant::from(true))]),
+        vec![],
+    );
+    d.state("a bond after the pairing was undone", |s| device(s, PHONE)["bonded"] == true);
+    assert!(
+        !logged_before_the_next_set(d, &rig.bluez.log, "w2", "Set Trusted true"),
+        "trusted on a bond the pairing did not make: {:?}",
+        rig.bluez.log.all()
+    );
+}
+
+/// A device removed while its bond is awaited takes the wait with it: one
+/// that BlueZ lists again at the same path, and that then bonds, was paired
+/// by whatever paired it then, not by the `pair` that waited.
+#[test]
+fn a_device_removed_while_its_bond_is_awaited_is_not_trusted_when_it_returns() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.bluez.phone.lock().unwrap().bond = Bond::Never;
+    let d = &mut rig.daemon;
+    d.send(json!({"id": "p1", "op": "pair", "device": PHONE}));
+    let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+    let p = prompt_of(&s, "confirm").unwrap();
+    d.ask(json!({"id": "a1", "op": "answer", "prompt": p["id"], "accept": true}));
+    assert_eq!(d.reply("p1")["ok"], true);
+
+    let server = rig.bluez.conn.object_server();
+    zbus::block_on(server.remove::<MockDevice, _>(PHONE)).unwrap();
+    d.state("the phone gone", |s| {
+        s["devices"].as_array().is_some_and(|l| l.iter().all(|v| v["path"] != PHONE))
+    });
+    let back = MockDevice {
+        log: rig.bluez.log.clone(),
+        agent: rig.bluez.agent.clone(),
+        d: rig.bluez.phone.clone(),
+    };
+    zbus::block_on(server.at(PHONE, back)).unwrap();
+    d.state("the phone back", |s| {
+        s["devices"].as_array().is_some_and(|l| l.iter().any(|v| v["path"] == PHONE))
+    });
+    rig.bluez.phone.lock().unwrap().bonded = true;
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Bonded", Variant::from(true))]),
+        vec![],
+    );
+    d.state("bonded on its return", |s| device(s, PHONE)["bonded"] == true);
+    assert!(
+        !logged_before_the_next_set(d, &rig.bluez.log, "w1", "Set Trusted true"),
+        "trusted on a bond made after the device it waited for was removed: {:?}",
+        rig.bluez.log.all()
+    );
+}
+
+/// A bluetoothd that leaves takes the daemon's waits with it: the next one's
+/// bond for the same path is that bluetoothd's pairing, not the daemon's.
+#[test]
+fn a_bluetoothd_that_leaves_while_a_bond_is_awaited_ends_the_wait() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.bluez.phone.lock().unwrap().bond = Bond::Never;
+    let d = &mut rig.daemon;
+    d.send(json!({"id": "p1", "op": "pair", "device": PHONE}));
+    let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+    let p = prompt_of(&s, "confirm").unwrap();
+    d.ask(json!({"id": "a1", "op": "answer", "prompt": p["id"], "accept": true}));
+    assert_eq!(d.reply("p1")["ok"], true);
+
+    zbus::block_on(rig.bluez.conn.release_name("org.bluez")).unwrap();
+    d.state("bluez gone", |s| s["bluez"] == false);
+    let next = Bluez::start(&rig._buses.system);
+    d.state("bluez back", |s| {
+        s["bluez"] == true && s["devices"].as_array().is_some_and(|l| l.len() == 3)
+    });
+    next.phone.lock().unwrap().bonded = true;
+    next.emit(PHONE, "org.bluez.Device1", HashMap::from([("Bonded", Variant::from(true))]), vec![]);
+    d.state("bonded under the next bluetoothd", |s| device(s, PHONE)["bonded"] == true);
+    assert!(
+        !logged_before_the_next_set(d, &next.log, "w1", "Set Trusted true"),
+        "trusted on another bluetoothd's bond: {:?}",
+        next.log.all()
+    );
+}
+
+/// A bond BlueZ reports after the pairing has returned is waited for: the
+/// device is trusted once `Bonded` turns true, and not a moment before.
+#[test]
+fn trust_waits_for_a_bond_that_comes_after_the_pairing() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.bluez.phone.lock().unwrap().bond = Bond::After(Duration::from_millis(700));
+    let d = &mut rig.daemon;
+    d.send(json!({"id": "p1", "op": "pair", "device": PHONE}));
+    let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+    let p = prompt_of(&s, "confirm").unwrap();
+    d.ask(json!({"id": "a1", "op": "answer", "prompt": p["id"], "accept": true}));
+    let r = d.reply("p1");
+    assert_eq!((r["ok"].as_bool(), r["connected"].as_bool()), (Some(true), Some(true)), "{r}");
+    let s = d.state("trusted", |s| device(s, PHONE)["trusted"] == true);
+    assert_eq!(device(&s, PHONE)["bonded"], true);
+    let log = rig.bluez.log.all();
+    let at =
+        |s: &str| log.iter().position(|l| l == s).unwrap_or_else(|| panic!("{s} not in {log:?}"));
+    assert!(at("RequestConfirmation answered ok") < at("Bonded true"), "{log:?}");
+    assert!(at("Bonded true") < at("Set Trusted true"), "trusted before the bond: {log:?}");
+    assert!(
+        at("Set Trusted true") < at(&format!("Connect {PHONE}")),
+        "a bond inside the grace is trusted before Connect: {log:?}"
+    );
+    assert_eq!(rig.bluez.log.count("Set Trusted true"), 1);
+}
+
+/// A bluetoothd that publishes no `Bonded` cannot say whether a pairing kept
+/// its keys, so nothing of the daemon's trusts its devices, and their
+/// services are refused; stderr says why.
+#[test]
+fn a_bluetoothd_that_does_not_say_bonded_gets_no_trust() {
+    let Some(mut rig) = Rig::start() else { return };
+    let old = MockOldDevice {
+        log: rig.bluez.log.clone(),
+        agent: rig.bluez.agent.clone(),
+        d: dev("AA:BB:CC:DD:EE:04", "Old", false, false, 4242),
+    };
+    assert!(zbus::block_on(rig.bluez.conn.object_server().at(OLD, old)).unwrap().is_none());
+    let d = &mut rig.daemon;
+    d.state("the old device listed", |s| {
+        s["devices"].as_array().is_some_and(|l| l.iter().any(|v| v["path"] == OLD))
+    });
+
+    d.send(json!({"id": "p1", "op": "pair", "device": OLD}));
+    let s = d.state("the confirm prompt", |s| prompt_of(s, "confirm").is_some());
+    let p = prompt_of(&s, "confirm").unwrap();
+    d.ask(json!({"id": "a1", "op": "answer", "prompt": p["id"], "accept": true}));
+    assert_eq!(d.reply("p1")["ok"], true);
+    let err = d.stderr_once("left untrusted");
+    assert!(err.contains("does not say whether the device is bonded"), "{err}");
+    assert!(!err.contains("AA:BB:CC:DD:EE:04") && !err.contains("dev_"), "{err}");
+    assert!(
+        !logged_before_the_next_set(d, &rig.bluez.log, "w1", &format!("Set Trusted true {OLD}")),
+        "{:?}",
+        rig.bluez.log.all()
+    );
+
+    let r = d.ask(json!({"id": "t1", "op": "trust", "device": OLD, "on": true}));
+    assert_eq!(r["error"], "bond-unknown", "{r}");
+
+    let uuid = "0000110b-0000-1000-8000-00805f9b34fb";
+    let call = rig.bluez.agent_call("AuthorizeService", (ObjectPath::try_from(OLD).unwrap(), uuid));
+    assert_eq!(error_name(&call.recv_timeout(WAIT).unwrap()), "org.bluez.Error.Rejected");
+}
+
+/// The agent's one unasked yes is a service of a device bonded and trusted.
+/// A service of anything else is refused or asked, and a pairing question is
+/// asked whatever the device, and is no until somebody says yes.
+#[test]
+fn a_service_is_let_through_unasked_only_for_a_bonded_trusted_device() {
+    let Some(mut rig) = Rig::start() else { return };
+    let uuid = "0000110b-0000-1000-8000-00805f9b34fb";
+    let service = |b: &Bluez, dev: &str| {
+        b.agent_call(
+            "AuthorizeService",
+            (OwnedObjectPath::try_from(dev.to_string()).unwrap(), uuid),
+        )
+    };
+    let no_prompts = |d: &mut Proc, id: &str| {
+        assert_eq!(d.ask(json!({"id": id, "op": "snapshot"}))["ok"], true);
+        assert_eq!(d.last.as_ref().unwrap()["prompts"], json!([]), "{id}");
+    };
+    let d = &mut rig.daemon;
+
+    // No Bonded at all, and not bonded: refused at once, with no card.
+    let r = service(&rig.bluez, BARE).recv_timeout(WAIT).unwrap();
+    assert_eq!(error_name(&r), "org.bluez.Error.Rejected");
+    let r = service(&rig.bluez, PHONE).recv_timeout(WAIT).unwrap();
+    assert_eq!(error_name(&r), "org.bluez.Error.Rejected");
+    no_prompts(d, "s1");
+
+    // Trusted without a bond is still not bonded.
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Trusted", Variant::from(true))]),
+        vec![],
+    );
+    d.state("the phone trusted", |s| device(s, PHONE)["trusted"] == true);
+    let r = service(&rig.bluez, PHONE).recv_timeout(WAIT).unwrap();
+    assert_eq!(error_name(&r), "org.bluez.Error.Rejected", "trusted and not bonded");
+    no_prompts(d, "s2");
+
+    // Bonded and not trusted: asked, with the service's UUID, and the
+    // person's answer is BlueZ's.
+    rig.bluez.emit(
+        HEADSET,
+        "org.bluez.Device1",
+        HashMap::from([("Trusted", Variant::from(false))]),
+        vec![],
+    );
+    d.state("the headset untrusted", |s| device(s, HEADSET)["trusted"] == false);
+    let call = service(&rig.bluez, HEADSET);
+    let s = d.state("the service prompt", |s| prompt_of(s, "service").is_some());
+    let p = prompt_of(&s, "service").unwrap();
+    assert_eq!(p["uuid"], uuid);
+    assert!(call.recv_timeout(Duration::from_secs(1)).is_err(), "answered before anybody did");
+    d.ask(json!({"id": "svc1", "op": "answer", "prompt": p["id"], "accept": false}));
+    assert_eq!(error_name(&call.recv_timeout(WAIT).unwrap()), "org.bluez.Error.Rejected");
+    let first = p["id"].clone();
+    let call = service(&rig.bluez, HEADSET);
+    let s = d.state("a second service prompt", |s| {
+        prompt_of(s, "service").is_some_and(|p| p["id"] != first)
+    });
+    let p = prompt_of(&s, "service").unwrap();
+    let r = d.ask(json!({"id": "svc2", "op": "answer", "prompt": p["id"], "accept": true}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(error_name(&call.recv_timeout(WAIT).unwrap()), "ok");
+
+    // Trusted again, its pairing questions are still the person's: nothing
+    // answers a confirmation or an authorisation but an answer.
+    rig.bluez.emit(
+        HEADSET,
+        "org.bluez.Device1",
+        HashMap::from([("Trusted", Variant::from(true))]),
+        vec![],
+    );
+    d.state("the headset trusted", |s| device(s, HEADSET)["trusted"] == true);
+    let confirm =
+        rig.bluez.agent_call("RequestConfirmation", (ObjectPath::try_from(HEADSET).unwrap(), 7u32));
+    let authorize =
+        rig.bluez.agent_call("RequestAuthorization", (ObjectPath::try_from(HEADSET).unwrap(),));
+    let s = d.state("both prompts", |s| {
+        prompt_of(s, "confirm").is_some() && prompt_of(s, "authorize").is_some()
+    });
+    assert!(confirm.recv_timeout(Duration::from_secs(1)).is_err(), "confirmed unasked");
+    assert!(authorize.try_recv().is_err(), "authorised unasked");
+    let id = prompt_of(&s, "confirm").unwrap()["id"].clone();
+    d.ask(json!({"id": "c1", "op": "answer", "prompt": id, "accept": false}));
+    assert_eq!(error_name(&confirm.recv_timeout(WAIT).unwrap()), "org.bluez.Error.Rejected");
+
+    // With the agent switched off, a question that still arrives is refused.
+    let slot = rig.bluez.agent.lock().unwrap().clone();
+    d.ask(json!({"id": "off", "op": "config", "agent": false}));
+    d.state("the agent off", |s| s["agent"] == "off");
+    assert_eq!(
+        error_name(&authorize.recv_timeout(WAIT).unwrap()),
+        "org.bluez.Error.Canceled",
+        "switched off with its card open"
+    );
+    *rig.bluez.agent.lock().unwrap() = slot.clone();
+    let r = rig
+        .bluez
+        .agent_call("RequestConfirmation", (ObjectPath::try_from(HEADSET).unwrap(), 8u32))
+        .recv_timeout(WAIT)
+        .unwrap();
+    assert_eq!(error_name(&r), "org.bluez.Error.Rejected");
+    d.ask(json!({"id": "on", "op": "config", "agent": true}));
+    d.state("the agent back", |s| s["agent"] == "ready");
+
+    // Nobody left to ask: the shell gone, the daemon ends, and the question
+    // it held is not a yes.
+    *rig.bluez.agent.lock().unwrap() = slot;
+    let pending =
+        rig.bluez.agent_call("RequestConfirmation", (ObjectPath::try_from(HEADSET).unwrap(), 9u32));
+    d.state("the last prompt", |s| prompt_of(s, "confirm").is_some());
+    d.close_stdin();
+    assert_eq!(d.exit(WAIT), Some(0));
+    let r = error_name(&pending.recv_timeout(WAIT).unwrap());
+    assert!(
+        r == "org.bluez.Error.Canceled" || r == "org.freedesktop.DBus.Error.NoReply",
+        "a question nobody can answer came back {r}"
+    );
+}
+
 #[test]
 fn received_files_land_inside_the_receive_folder_under_a_safe_name() {
     let Some(mut rig) = Rig::start() else { return };
@@ -2029,6 +2482,29 @@ fn received_files_land_inside_the_receive_folder_under_a_safe_name() {
         PathBuf::from(call.recv_timeout(Duration::from_secs(3)).unwrap().unwrap()),
         recv.join("file")
     );
+    // A device trusted with no bond is asked, as an untrusted one is: the
+    // trust that lets files in unasked is a bonded device's.
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Trusted", Variant::from(true))]),
+        vec![],
+    );
+    d.state("the phone trusted, not bonded", |s| {
+        device(s, PHONE)["trusted"] == true && device(s, PHONE)["bonded"] == false
+    });
+    let (_, call) = rig.obexd.push(6, "y.bin", "AA:BB:CC:DD:EE:01");
+    let s = d.state("the trusted unbonded device is asked", |s| prompt_of(s, "push").is_some());
+    let id = prompt_of(&s, "push").unwrap()["id"].clone();
+    d.ask(json!({"id": "rej6", "op": "answer", "prompt": id, "accept": false}));
+    assert_eq!(call.recv_timeout(WAIT).unwrap().unwrap_err(), "org.bluez.obex.Error.Rejected");
+    rig.bluez.emit(
+        PHONE,
+        "org.bluez.Device1",
+        HashMap::from([("Trusted", Variant::from(false))]),
+        vec![],
+    );
+    d.state("the phone untrusted again", |s| device(s, PHONE)["trusted"] == false);
     // An untrusted device is still asked.
     let (_, call) = rig.obexd.push(4, "x.bin", "AA:BB:CC:DD:EE:01");
     d.state("the untrusted device is asked", |s| prompt_of(s, "push").is_some());
