@@ -11,8 +11,9 @@
 //! gets the Canceled answer.
 //!
 //! The methods hold no state. They describe the call to the core thread and
-//! wait for its answer; the core decides what is shown, what is accepted
-//! silently, and when a request times out.
+//! wait for its answer; the core decides what is shown, what is answered
+//! without a person -- a refusal, or a service of a bonded, trusted device
+//! and nothing else (`bond::request`) -- and when a request times out.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -402,5 +403,19 @@ impl ObexAgent {
         self.check(conn, &hdr).await?;
         self.post(AgentEvent::Cancel(Origin::Obex));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A prompt the core drops unanswered -- the daemon exiting, BlueZ gone,
+    /// the agent switched off -- is a cancel, never a yes.
+    #[test]
+    fn a_prompt_dropped_unanswered_is_a_cancel() {
+        let (tx, rx) = async_channel::bounded::<Answer>(1);
+        drop(tx);
+        assert_eq!(zbus::block_on(wait(rx)), Answer::Cancel);
     }
 }

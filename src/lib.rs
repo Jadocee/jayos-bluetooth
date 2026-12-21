@@ -9,12 +9,14 @@
 //! failure only to its log.
 //!
 //! The modules split along what can be tested without a bus. `protocol`,
-//! `model`, `prompts`, `transfers`, `files`, `discovery` and `throttle` are
-//! pure and carry the unit tests; `agent`, `bus`, `portal` and `daemon` are
-//! the D-Bus half, held by `tests/daemon.rs` against a mock BlueZ and a mock
-//! obexd on private buses; `control` and `client` are the socket.
+//! `model`, `prompts`, `bond`, `transfers`, `files`, `discovery` and
+//! `throttle` are pure and carry the unit tests; `agent`, `bus`, `portal`
+//! and `daemon` are the D-Bus half, held by `tests/daemon.rs` against a mock
+//! BlueZ and a mock obexd on private buses; `control` and `client` are the
+//! socket.
 
 pub mod agent;
+pub mod bond;
 pub mod bus;
 pub mod client;
 pub mod control;
