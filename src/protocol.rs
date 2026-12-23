@@ -15,7 +15,8 @@ pub enum Files {
     Off,
     /// A prompt for every push.
     Ask,
-    /// Accept silently from a device whose `Trusted` is true; ask for the rest.
+    /// Accept silently from a device whose `Trusted` and `Bonded` are both
+    /// true; ask for the rest.
     Trusted,
 }
 

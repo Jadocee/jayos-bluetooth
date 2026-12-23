@@ -25,8 +25,8 @@ account of those, and the paths below that are not this repository's --
 
 **What has run here, and what has only been read.** There is no Bluetooth
 adapter, no bluetoothd and no obexd in the container this was built in, so
-everything executed ran against stand-ins. `cargo test` is 108 tests: 79 in
-the crate's modules, and 29 in `tests/daemon.rs` that start the real binary
+everything executed ran against stand-ins. `cargo test` is 124 tests: 88 in
+the crate's modules, and 36 in `tests/daemon.rs` that start the real binary
 against a mock BlueZ and a mock obexd, each on a `dbus-daemon` of its own
 standing in for the system and the session bus.
 `tests/shell/test-manager.sh` is 35 assertions on the binary run the way the
@@ -267,9 +267,9 @@ third is what has been done here to the second.
 | Sorted: unknown last, then connected, trusted, RSSI **weakest first**, name | Connected, paired, trusted, named before unknown, **stronger signal first** with no reading last, then name and address | Executed, and mutation-tested |
 | *Hide Unknown Devices*, for rows added after it is switched on | *Hide unnamed devices*, applied to the whole list at once, and never to a paired or connected device | Executed |
 | The device page: icon, alias, a Connected switch with a spinner | The row opens in place: Connect or Disconnect, Pair or Cancel, with the daemon's `busy` while a command is in flight | Executed: the crate; the page under Qt |
-| Connect: `Pair` when not paired, then `Connect` twice | `pair`: `Pair`, then `Trusted`, then one `Connect`; the reply is ok when `Pair` worked, with the connection's own result beside it. `connect` on an unpaired device pairs first | Executed |
+| Connect: `Pair` when not paired, then `Connect` twice | `pair`: `Pair`, then `Trusted` once BlueZ says `Bonded` (*Bond before trust*), then one `Connect`; the reply is ok when `Pair` worked, with the connection's own result beside it. `connect` on an unpaired device pairs first | Executed |
 | Rename, refusing a name another device has | The rename field, refusing a name over 248 bytes or one another device on the adapter shows; empty gives the device back its own name | Executed |
-| Trusted and Blocked switches | The same, and *Wakes this computer* for an input device, the only kind BlueZ's `WakeAllowed` applies to | Executed |
+| Trusted and Blocked switches | The same, with trust given only to a bonded device, and *Wakes this computer* for an input device, the only kind BlueZ's `WakeAllowed` applies to | Executed |
 | Remove, after a confirmation | *Remove…*, then *Remove* or *Keep* in place | Executed: the command; the confirmation read |
 | Battery, from `Battery1` | `battery` on the row, from the same interface | Executed |
 | Audio profiles, from PulseAudio's card, `off` excluded; a switch for `off` | *Audio profile*: every profile the card offers and can use, best first and `off` last, through `jayos-devices profiles` and `jayos-devices profile <card> <name>`. PipeWire has a card only for a connected device, so only then, with *Check again* for a card that arrives late | Executed: `cargo test -p jayos-hw` and the page fetching them under Qt; pactl's format read |
@@ -281,7 +281,7 @@ third is what has been done here to the second.
 | Toasts, from a table of BlueZ's errors | Through `friendlyError`, against BlueZ's real strings, falling back to BlueZ's own message rather than "Unknown error": a line under the buttons of the row whose button was pressed, while that row is open; the page's top line otherwise, and for the adapter's switches; and the card's failure line | Executed: every row; the row's line under Qt |
 | Settings in GSettings | Four keys in `settings.json` | Executed: the `config` command against the mock, and the service sending it again on a change, under Qt in `tools/test-bluetooth-ui.sh` |
 | Window size, keyboard shortcuts, *About* | Nothing: it is a page in the control room | — |
-| Its README's "doesn't work": auto-trust on pair | Done: `pair` trusts | Executed |
+| Its README's "doesn't work": auto-trust on pair | Done: `pair` trusts what it pairs, once the pairing is bonded | Executed |
 | Its README's "doesn't work": remembering an allowed service | Trust is the remembering: BlueZ authorises a trusted device's services without asking the agent (`process_auth_queue`, `src/adapter.c`), and an untrusted one is asked each time | Read |
 | Its README's "doesn't work": running in the background | The shell is the background: the daemon runs for the session, and the prompts come with the page closed | Read: no compositor here |
 
@@ -295,9 +295,10 @@ named beside it, with what holds it.
   the stronger first, and `ts/test/bluetooth.mjs` keeps overskride's order as a
   regression case: reversing the direction fails four assertions.
 - **It never trusts what it pairs**, and its README lists that as not working.
-  `pair` sets `Trusted` after `Pair`, so the device reconnects without asking —
-  which is what the network popup has always done for a paired device it
-  connects.
+  `pair` sets `Trusted` after `Pair` once BlueZ says the pairing is bonded, so
+  the device reconnects without asking -- which is what the network popup has
+  always done for a paired device it connects. A pairing that kept no key is
+  not trusted at all (*Bond before trust*).
 - **It calls `Connect` twice after `Pair`**, and the second can come back
   already-connected, which it treats as a failure. One `Connect` here.
 - **Its display prompts block BlueZ.** `DisplayPinCode` and `DisplayPasskey`
@@ -380,7 +381,7 @@ more are waiting.
 | `passkey` | `RequestPasskey` | a field, six digits; 000000 is valid | *Pair*, *Cancel* |
 | `confirm` | `RequestConfirmation` | the passkey, large, padded to six digits | *Confirm*, *Cancel* |
 | `authorize` | `RequestAuthorization` | who is asking | *Allow*, *Deny* |
-| `service` | `AuthorizeService` | the service, named from its UUID | *Allow*, *Deny* |
+| `service` | `AuthorizeService`, for a device that is bonded and not trusted | the service, named from its UUID | *Allow*, *Deny* |
 | `displayPin` | `DisplayPinCode` | the PIN to type on the other device | *Cancel pairing*, *Dismiss* |
 | `displayPasskey` | `DisplayPasskey` | the passkey, and how many digits are typed | *Cancel pairing*, *Dismiss* |
 | `push` | `AuthorizePush`, from obexd | the file's cleaned name and size | *Accept*, *Decline* |
@@ -446,6 +447,85 @@ a machine where blueman or another program should answer instead, and the page
 says pairing requests are left to another program. If no program answers, a
 device that asks a question cannot pair.
 
+## Bond before trust
+
+Since 1.2.0 the daemon trusts a device only once BlueZ says it is bonded, and
+its agent says yes to nothing on its own but a service of a device already
+bonded and trusted. `src/bond.rs` holds the policy, and its module comment
+the reasons.
+
+**`Paired` is not `Bonded`.** BlueZ's `Device1` keeps the two apart:
+`Paired` says the pairing that sets up an encrypted link has completed, and
+`Bonded` that "the information exchanged on pairing process has been stored
+and will be persisted" (`doc/org.bluez.Device.rst`, BlueZ 5.88, read).
+BlueZ sets `Bonded` when it stores a key the kernel hinted to keep
+(`device_set_bonded`, from `new_link_key_callback` and
+`new_long_term_key_callback` in `src/adapter.c`, read), so an LE peer that
+asked for no bonding ends Paired and not Bonded, and a bond can be reported
+after `Paired`. Trust is what lets a device's services in with no question
+(`process_auth_queue`, the same file), so a trusted device with no stored key
+is trust in whatever next answers at its address.
+
+**`pair` trusts once `Bonded` is true.** After a `Pair` of its own returns,
+the daemon reads `Bonded` from its model, which BlueZ's `PropertiesChanged`
+keeps current. True, it sets `Trusted`; false, it waits for `Bonded` to turn
+true, for 30 seconds (`BOND_WAIT`), and trusts then. A device unpaired or
+removed while it waits, or one whose bluetoothd leaves or hands its name on,
+is not trusted when a bond turns up after: that bond is another pairing's. `pair`
+holds its `Connect` up to five seconds (`TRUST_GRACE`) for the trust, so that
+a device opening a profile of its own as it connects is not asked about as
+an untrusted one, and then connects untrusted. A bluetoothd that publishes
+no `Bonded` -- it arrived in BlueZ 5.65 (its `ChangeLog`, read) -- cannot be
+asked, so a device it pairs is never trusted, and stderr says why without
+naming the device.
+
+**`trust` needs a bond too.** `trust` with `on` true is refused with
+`not-bonded` for a device whose `Bonded` is false, the unpaired among them,
+and `bond-unknown` where bluetoothd publishes no `Bonded`; BlueZ is not
+asked. Taking trust away is never refused.
+
+**What the agent answers by itself.**
+
+| request | bonded and trusted | bonded, not trusted | not bonded | `Bonded` not published |
+|---|---|---|---|---|
+| `AuthorizeService` | yes, with no card | a card | `Rejected`, with no card | `Rejected`, with no card |
+| every other question | a card | a card | a card | a card |
+
+bluetoothd itself lets a trusted device's service through without calling
+the agent (`process_auth_queue`), so the first cell is the same answer
+reached either way. A service of a device with no bond is refused before
+anybody is asked, since no answer can say who is at the other end of a link
+no key protects. Object Push is not among the services bluetoothd asks about
+(`.authorize = false`, `src/profile.c`, read), so a push from a phone never
+paired here still reaches its own card in *Receiving files*.
+
+**Anything short of a yes is a no.** A card nobody answers is `Rejected`
+when the daemon's backstop runs out, five seconds after BlueZ's own 60, which
+BlueZ takes as a refusal; BlueZ's `Cancel` is `Canceled`; the agent switched
+off, or BlueZ gone, cancels every card; and a daemon whose shell has gone
+exits, and every question it held ends `Canceled`, or with the bus's
+`NoReply` when the reply could not be sent before it went. A display prompt
+is answered at once, as before: it only shows a code for the other device.
+
+**And BlueZ's own Just Works.** `share/bluetooth/main.conf` sets
+`JustWorksRepairing = never`, BlueZ's default, so that a peer pairing again
+over Just Works with a device already paired is refused by bluetoothd rather
+than accepted with no question (`device_confirm_passkey`, `src/device.c`,
+read). bluetoothd accepts Just Works by itself only for a pairing this
+machine started (the same function), which is a pairing somebody here
+asked for.
+
+`tests/daemon.rs` holds each of these against the mock BlueZ: a pairing that
+keeps no key, one whose bond comes after `Pair` has returned, a device
+removed and a bluetoothd gone while a bond is awaited, a bluetoothd without
+`Bonded`, every row of the table, the agent switched off, and the daemon gone
+with a question open. `bond::tests` holds the policy over every kind of
+request and every value of `Bonded` and `Trusted`. Two guards are read and
+not run: the 30 seconds' end, whose arithmetic `bond::tests` holds and whose
+call in the daemon no test waits out, and the wait ended for a bluetoothd
+that hands its name straight to another, which the mock cannot do; the
+test of one that leaves fails only with both ends of the wait removed.
+
 ## Receiving files
 
 **Where they land.** *Save received files to* (`bluetoothReceiveDir`), or, when
@@ -496,13 +576,14 @@ the answer a timeout gives.
 |---|---|
 | `off` | the file agent is not registered, and obexd refuses a push when no agent is (`opp_chkput`, `obexd/plugins/opp.c`, read) |
 | `ask` | every file, from every device, is a card. The default |
-| `trusted` | a device whose `Trusted` is set sends without asking; any other is asked |
+| `trusted` | a device whose `Trusted` and `Bonded` are both set sends without asking; any other is asked |
 
 **`trusted` is a real cost, and the setting says so in its own words**: *accept
 from trusted devices unasked, ask the rest*, under a description that ends *any
 device you once trusted can then send files*. Pairing from the page trusts the
-device, so that is every phone, headset and laptop ever paired here, including
-one sold since. A file arriving is not a file opened, but it is a file written
+device once it is bonded, so that is every phone, headset and laptop ever
+paired here, including one sold since. A device trusted with no bond -- by
+another program, or here before 1.2.0 -- is asked like any other. A file arriving is not a file opened, but it is a file written
 into your downloads by somebody you did not ask. Overskride showed a warning
 the first time and then ignored the answer; here the warning is in the choice,
 every time it is looked at.
@@ -645,6 +726,70 @@ restarts a running bluetoothd with `try-restart` to read it; JayOS's
 `[General] Experimental` back. An upgrade of bluez leaves the installed file
 in place and puts upstream's beside it as `.pacnew`.
 
+## Found and paired only while looking
+
+Since the release after 1.1.1, `main.conf` bounds how long the machine can be
+found and paired with, and the daemon opens pairing for its own pairings.
+What keeps the machine closed the rest of the time is the client's: JayOS's
+shell turns Discoverable and Pairable off whenever nothing is looking for
+devices (JayOS's `docs/features/BLUETOOTH.md`, *Visible only while
+looking*). This package's half is what holds when no client does.
+
+**The two timeouts.** `DiscoverableTimeout = 180` is how long the adapter
+answers every inquiry with its name once something makes it discoverable,
+and the kernel counts it: BlueZ hands it over with the Set Discoverable
+management command (`property_set_mode`, BlueZ's `src/adapter.c`, read in
+5.88), so it ends on time even when bluetoothd or the program that asked has
+gone. 180 is upstream's own default, stated so that a `main.conf` with 0 --
+discoverable for good -- cannot leave the machine findable by anybody in
+range. `PairableTimeout = 180` closes pairing 180 seconds after it opens,
+whoever opened it, where upstream's default, 0, leaves it open. It matters
+because BlueZ opens pairing itself whenever a pairing agent becomes the
+default (`adapter_set_io_capability`, same file, read): every start of this
+daemon, which registers one, left the machine open to pairing until
+something closed it. The timer is bluetoothd's, so it holds through a client
+that crashes. Through this daemon going, the agent going with it holds too:
+with no default agent left, BlueZ closes pairing itself, as it opened it.
+`AlwaysPairable = false` is upstream's default, stated: true makes every
+adapter pairable from the start, and with no agent registered it answers as
+a device with no input and no output, which the kernel accepts as "just
+works" without asking anybody (`hci_event.c`, Linux 7.4-rc6, read).
+
+**What Pairable off does, and costs.** Pairable is the kernel's bondable
+setting. Off, a device that asks to pair is refused -- the kernel answers its
+IO capability request with "pairing not allowed" -- and a device already
+paired reconnects with the key it has, which is looked for before the
+setting is, on BR/EDR and on LE (`net/bluetooth/hci_event.c` and `smp.c`,
+read). LE advertising is not a third switch: BlueZ advertises only what a
+program registers through `LEAdvertisingManager1`, and gives an
+advertisement without flags of its own the discoverable flag only while the
+adapter is discoverable (`src/advertising.c`, read). Nothing here registers
+one. The cost is on this side: a pairing the machine starts while
+Pairable is off keeps no key, since the kernel asks for the non-bonding
+exchange in its own IO capability reply and leaves the bonding flag and the
+keys out of an LE pairing request (the same two files, read). The device is
+then paired and not bonded, and BlueZ refuses its next connection.
+
+**So the daemon opens pairing for its own Pair.** `pair`, and `connect` on a
+device not yet paired, run `open_pairing` (`src/daemon.rs`) before Pair: on
+the device's adapter, Pairable is set where it is off, and where it is on
+with a timeout, PairableTimeout is set again to the value it has, which is
+what makes bluetoothd count it from now (`property_set_pairable_timeout` and
+`trigger_pairable_timeout`, `src/adapter.c`, read) -- opened by a search 170
+seconds before, it would otherwise close ten seconds into the pairing. With
+no timeout there is nothing to count, and nothing is set. bluetoothd closes
+it again as it closes any other opening, so the adapter is no more open than
+BlueZ leaves it after an agent registers. A refusal is said on stderr, and
+the Pair goes ahead.
+
+**Run:** `this_daemons_pair_opens_pairing_on_the_adapter_first` in
+`tests/daemon.rs`, against the mock BlueZ: closed, then open with a timeout,
+then open with none. Mutated, six changes -- the opening dropped, made after
+Pair, its timeout branch dropped or taken at 0, the adapter read as always
+pairable, and the empty-adapter guard turned round -- each failed it, and
+each was restored. **Read, not run:** BlueZ and the kernel themselves, every
+claim above about them, and a device pairing.
+
 ## Host privacy, for controllers paired over LE
 
 Since 1.1.0 the file sets `[General] Privacy = device`. Without host
@@ -684,7 +829,7 @@ are ignored; an unknown `op` is the error `unknown-op`.
 | `adapter-name` | `adapter`: path, `name`: string |
 | `discoverable-timeout` | `adapter`: path, `seconds`: number |
 | `connect`, `disconnect`, `pair`, `cancel-pair`, `remove` | `device`: path |
-| `trust`, `block`, `wake` | `device`: path, `on`: bool |
+| `trust`, `block`, `wake` | `device`: path, `on`: bool; `trust` with `on` true is refused for a device that is not bonded |
 | `rename` | `device`: path, `name`: string; empty gives back the device's own name |
 | `send` | `device`: path, `files`: absolute paths |
 | `pick` | `device`: path — the portal's chooser, then as `send` |
@@ -709,7 +854,8 @@ command in flight. A failed reply carries the D-Bus error's name in `error` and
 its message in `message`, which is where BlueZ puts a `br-connection-*` reason;
 the daemon's own are `bad-request`, `no-such-device`, `no-such-adapter`,
 `no-such-prompt`, `no-such-transfer`, `bluez-absent`, `obex-absent`,
-`portal-unavailable`, `file-unreadable` and `receive-dir`.
+`portal-unavailable`, `file-unreadable`, `receive-dir`, and, since 1.2.0,
+`not-bonded` and `bond-unknown` (*Bond before trust*).
 
 **The verbs:**
 
@@ -733,7 +879,7 @@ JayOS's `docs/HELPERS.md` lists them with its other helpers.
 
 ```bash
 tools/check.sh                    # all of it: syntax, the contract, cargo, every suite
-cargo test --locked               # 108: 79 unit, 29 against a mock BlueZ and obexd
+cargo test --locked               # 124: 88 unit, 36 against a mock BlueZ and obexd
 tests/shell/test-manager.sh       # 35: the binary, with no bus and on an empty one
 tests/shell/test-packaging.sh     # the version, steps.sh package against contract/files.txt
 tests/shell/test-release.sh       # tools/release.sh and tools/publish-release.sh

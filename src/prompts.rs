@@ -446,6 +446,31 @@ mod tests {
         assert_eq!(b.next_deadline(), None);
     }
 
+    /// No kind of request is ever accepted because nobody answered it: a
+    /// timeout is a Reject, and a prompt dropped unanswered -- the daemon
+    /// exiting, BlueZ gone -- leaves its call to read the closed channel as
+    /// a Canceled (`agent::wait`).
+    #[test]
+    fn every_kind_times_out_as_a_rejection_and_none_as_a_yes() {
+        let now = Instant::now();
+        for kind in
+            [Kind::Pin, Kind::Passkey, Kind::Confirm, Kind::Authorize, Kind::Service, Kind::Push]
+        {
+            let mut b = Book::default();
+            let (_, r) = open(&mut b, kind, "/d", now);
+            let gone = b.take_expired(now + REQUEST_TIMEOUT.max(PUSH_TIMEOUT));
+            assert_eq!(gone.len(), 1, "{kind:?}");
+            for p in gone {
+                p.time_out();
+            }
+            assert_eq!(r.try_recv(), Ok(Answer::Reject), "{kind:?}");
+
+            let (id, r) = open(&mut b, kind, "/d", now);
+            drop(b.take(id));
+            assert!(r.try_recv().is_err() && r.is_closed(), "{kind:?}: dropped unanswered");
+        }
+    }
+
     #[test]
     fn a_push_is_refused_before_obexd_would_take_its_silence_as_a_yes() {
         let mut b = Book::default();
