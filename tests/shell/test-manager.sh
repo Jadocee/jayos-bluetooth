@@ -200,7 +200,10 @@ CONF
     else
         # One bus in both roles: neither org.bluez nor org.bluez.obex is on it.
         export SYSTEM_BUS="$ADDR" SESSION_BUS="$ADDR"
-        RUN="$WORK/run-bus"
+        # Beside the bus and not in $WORK: a socket's address holds 108
+        # characters, and under a long TMPDIR the daemon, which binds from the
+        # directory itself, was up where no client could reach it.
+        RUN="$SOCKDIR/run"
         mkfifo "$WORK/in"
         run_bt "$RUN" daemon < "$WORK/in" > "$WORK/daemon.out" 2>"$WORK/daemon.err" &
         DAEMON_PID=$!
