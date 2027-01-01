@@ -65,7 +65,7 @@ echo "steps.sh package, against contract/files.txt"
 # case needs no build and cannot be satisfied by an old one in target/.
 TREE="$WORK/tree"
 mkdir -p "$TREE/target/release"
-cp -r "$ROOT/packaging" "$ROOT/share" "$ROOT/contract" "$TREE/"
+cp -R "$ROOT/packaging" "$ROOT/share" "$ROOT/contract" "$TREE/"
 cp "$ROOT/LICENSE" "$ROOT/Cargo.toml" "$ROOT/VERSION" "$TREE/"
 printf '#!/bin/sh\nexit 0\n' > "$TREE/target/release/jayos-bluetooth"
 chmod 755 "$TREE/target/release/jayos-bluetooth"
@@ -145,8 +145,8 @@ else
     LINKS=""
     for c in /usr/bin/curl /usr/bin/python3 /usr/bin/xmllint /usr/bin/ssh; do
         [[ -x "$c" ]] || continue
-        if readelf -d "$c" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' \
-            | grep -qvxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2|ld-linux-aarch64\.so\.1'; then
+        if grep -qvxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2|ld-linux-aarch64\.so\.1' \
+            < <(readelf -d "$c" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'); then
             LINKS=$c
             break
         fi
@@ -223,7 +223,7 @@ check "prepare, build, check and package call fetch, build, check and package <p
     "fetch|build|check|package $WORK/pkgdir" "$(paste -sd'|' "$WORK/steps.calls")"
 check "every verb it calls is one contract/steps.txt lists" "" \
     "$(cut -d' ' -f1 "$WORK/steps.calls" | while IFS= read -r v; do
-        grep -vE '^#' "$ROOT/contract/steps.txt" | cut -d' ' -f1 | grep -qxF "$v" || echo "$v"; done)"
+        grep -qxF "$v" < <(grep -vE '^#' "$ROOT/contract/steps.txt" | cut -d' ' -f1) || echo "$v"; done)"
 check "it names no source of its own: the checkout is the source" "" \
     "$(sed -n 's/^source=(\(.*\))$/\1/p' "$RECIPE")"
 DEPS=$(sed -n "s/^depends=(\(.*\))$/\1/p" "$RECIPE" | tr -d "'")
