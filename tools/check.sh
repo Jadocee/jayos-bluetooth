@@ -7,10 +7,11 @@
 # Exit 0: everything that ran passed; the cases a suite ran past without
 # exercising -- its counted skips, `  skip ...` lines -- are named in the
 # summary, and the last line says how many. 1: something failed. 2: nothing
-# failed but a whole step could not run -- no cargo, no git, no dbus-daemon --
-# which is a different answer from "clean" and is reported as one. A check
-# that examined nothing must not be counted as a check that found nothing,
-# and a run that skipped a case must not end on the line a full run prints.
+# failed but a whole step could not run -- no cargo, no git, no dbus-daemon,
+# no ShellCheck -- which is a different answer from "clean" and is reported as
+# one. A check that examined nothing must not be counted as a check that found
+# nothing, and a run that skipped a case must not end on the line a full run
+# prints.
 #
 # The same three statuses as jayos's suites, because jayos's installer reads
 # its own suites' answers the same way, and as jayos-audio's tools/check.sh,
@@ -19,11 +20,11 @@
 # What runs: every script's syntax, the contract against the code, the crate
 # built, its tests -- 88 in its modules and 36 in tests/daemon.rs, which start
 # the binary against a mock BlueZ and obexd on dbus-daemons of their own --
-# clippy's verdict under the crate's rust-version, rustfmt's verdict, and then
-# every tests/shell/test-*.sh, test-manager.sh
-# over the debug build just made rather than whatever release build an
-# earlier run left. tools/release.sh runs this over a worktree of the commit
-# it is asked to tag, and the release workflow runs it at the tag.
+# clippy's verdict under the crate's rust-version, rustfmt's verdict, every
+# script against ShellCheck, and then every tests/shell/test-*.sh,
+# test-manager.sh over the debug build just made rather than whatever release
+# build an earlier run left. tools/release.sh runs this over a worktree of the
+# commit it is asked to tag, and the release workflow runs it at the tag.
 
 set -uo pipefail
 
@@ -71,35 +72,54 @@ run() {
     esac
 }
 
-# The scripts git knows of, tracked or not yet added, or every script in the
+# The files git knows of, tracked or not yet added, or every file in the
 # tree outside a git checkout -- where `git ls-files` lists nothing, and a
-# syntax step over nothing would report clean having examined nothing.
+# step over nothing would report clean having examined nothing.
 #
 # Untracked as well as tracked, minus what .gitignore names (target/, and
-# makepkg's src/ and pkg/): tracked alone skipped every file not yet added,
-# so a new script with a syntax error passed this step -- jayos-audio's
-# check.sh found that in its own tree. A tracked file deleted from the work
-# tree is listed too, and is skipped below rather than reported as a syntax
-# error.
-scripts() {
+# makepkg's src/ and pkg/): tracked alone skipped every file not yet added, so
+# a new script with a fault in it passed both steps below. A tracked file
+# deleted from the work tree is listed too, and is passed over rather than
+# reported, and so is a link, which is checked where it points.
+known_files() {
     # "true", not merely exit 0: inside a .git directory it exits 0 and
     # prints "false", and ls-files there lists nothing.
     if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
-        git ls-files --cached --others --exclude-standard '*.sh' 'packaging/arch/PKGBUILD'
+        git ls-files --cached --others --exclude-standard
     else
-        find . \( -path ./target -o -path ./packaging/arch/src -o -path ./packaging/arch/pkg \) -prune -o -type f \
-            \( -name '*.sh' -o -path ./packaging/arch/PKGBUILD \) -print
+        find . \( -path ./.git -o -path ./target -o -path ./packaging/arch/src -o -path ./packaging/arch/pkg \) -prune \
+            -o -type f -print | sed 's|^\./||'
     fi
+}
+
+# The shell scripts among them: every `.sh`, and every other file whose
+# first line is a sh or bash shebang, as JayOS's check_shellcheck draws the
+# line. The recipe is not one: it has no shebang, its fields are variables
+# only makepkg reads, and namcap is its linter; the syntax step below still
+# parses it.
+shell_scripts() {
+    local path first
+    while IFS= read -r path; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        if [[ "$path" == *.sh ]]; then
+            printf '%s\n' "$path"
+            continue
+        fi
+        # At most a line's start: a binary has no newline to stop at.
+        first=""
+        IFS= read -r -n 128 first <"$path" 2>/dev/null
+        [[ "$first" =~ ^\#![[:space:]]*/[^[:space:]]*/(env[[:space:]]+(-S[[:space:]]+)?)?(ba)?sh([[:space:]]|$) ]] \
+            && printf '%s\n' "$path"
+    done < <(known_files)
 }
 
 step "shell syntax"
 syntax() {
     local f bad=0 n=0
     while IFS= read -r f; do
-        [[ -f "$f" ]] || continue
         n=$((n + 1))
         bash -n "$f" || { echo "  syntax error in $f"; bad=1; }
-    done < <(scripts)
+    done < <(shell_scripts; [[ -f packaging/arch/PKGBUILD ]] && echo packaging/arch/PKGBUILD)
     if (( n == 0 )); then
         echo "  no scripts found; this step examined nothing"
         return 2
@@ -162,6 +182,47 @@ rust_checks() {
 run "the crate" rust_checks
 [[ -x target/debug/jayos-bluetooth ]] \
     && export JAYOS_BLUETOOTH_BIN="$ROOT/target/debug/jayos-bluetooth"
+
+# Every shell script, against ShellCheck at severity warning, with JayOS's
+# own command for its scripts: -x and SCRIPTDIR, from the root, so that a
+# `source` is followed both where its path is written from the script and
+# where a `# shellcheck source=` directive names it.
+#
+# AT WARNING, because info and style are what ShellCheck itself files as a
+# matter of taste, and a gate over taste is argued with rather than obeyed. A
+# finding that is wrong for the code it is on is disabled on the line above
+# that code, `# shellcheck disable=SCxxxx`, with the reason on the line above
+# the directive. There is no .shellcheckrc: no rule is wrong everywhere here.
+#
+# WITHOUT DATAFLOW ANALYSIS, --extended-analysis=false, as JayOS runs it, for
+# the memory JayOS measured it taking over large suites. 0.10 is the first
+# ShellCheck to take the option, and 0.9 refuses it: a refusal, or a file it
+# could not read, is a ShellCheck that could not check, which is not a pass.
+# So is no ShellCheck at all: this step's subject is ShellCheck's answer, and
+# without one it has examined nothing.
+step "ShellCheck"
+shellcheck_all() {
+    local status
+    local -a files=()
+    if ! command -v shellcheck >/dev/null 2>&1; then
+        echo "  no shellcheck, so no script was checked against it (pacman -S shellcheck)"
+        return 2
+    fi
+    mapfile -t files < <(shell_scripts)
+    if (( ${#files[@]} == 0 )); then
+        echo "  no shell scripts found; this step examined nothing"
+        return 2
+    fi
+    shellcheck -x -P SCRIPTDIR -S warning --extended-analysis=false -- "${files[@]}"
+    status=$?
+    case $status in
+        0)  echo "  ShellCheck $(shellcheck --version | sed -n 's/^version: //p') finds nothing at warning or above in ${#files[@]} scripts" ;;
+        1)  return 1 ;;
+        *)  echo "  ShellCheck could not check (exit $status): 3 and 4 are an option it does not take, so 0.10 or later is wanted"
+            return 2 ;;
+    esac
+}
+run "ShellCheck" shellcheck_all
 
 # nullglob, so a tree with no suites runs none rather than one named by the
 # unexpanded pattern -- which failed as "No such file or directory" -- and the

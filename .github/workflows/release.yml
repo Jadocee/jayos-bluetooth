@@ -60,6 +60,23 @@ jobs:
       - name: mold, the linker the recipe builds with
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
 
+      # ShellCheck 0.12.0, the project's newest release, which the check
+      # holds every script to with --extended-analysis=false. Not Ubuntu's:
+      # its 24.04 archive carries 0.9.0, which refuses that option -- 0.10 is
+      # the first to take it -- and the check counts a ShellCheck that
+      # refuses it as one that could not check. The project's own release
+      # instead, refused unless its tarball has the sha256 taken from that
+      # release's tarball when this step was written.
+      - name: ShellCheck, the version the check runs with
+        env:
+          SHELLCHECK_URL: https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.xz" "$SHELLCHECK_URL"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"
+
       - name: The package's check, at the tag
         run: tools/check.sh
 

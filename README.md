@@ -47,9 +47,10 @@ at `$XDG_RUNTIME_DIR/quickshell/bluetooth/control.sock`.
     tools/check.sh
 
 Runs a syntax check over every script, the contract against the code,
-`cargo build`, `cargo test --locked` and `cargo fmt --check`, and every suite
-in `tests/shell/`. Exit 0 is clean, 1 is a failure, 2 is "could not run" (no
-cargo, no git) -- which is not the same answer as clean and is not reported as
+`cargo build`, `cargo test --locked` and `cargo fmt --check`, ShellCheck at
+severity warning over every script, and every suite in `tests/shell/`. Exit 0
+is clean, 1 is a failure, 2 is "could not run" (no cargo, no git, no
+ShellCheck) -- which is not the same answer as clean and is not reported as
 one.
 
 ## Linking
